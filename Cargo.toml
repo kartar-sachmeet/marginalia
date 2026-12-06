@@ -1,0 +1,40 @@
+[package]
+name = "marginalia"
+version = "0.1.0"
+edition = "2021"
+description = "A fast, pen-first launcher for the reMarkable 2 with notebooks, ebooks and Claude built in"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+epub = "2"
+fontdue = "0.9"
+libc = "0.2"
+minifb = { version = "0.27", optional = true }
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = "0.11"
+zune-jpeg = "0.5"
+ureq = { version = "2", features = ["json"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+dom_smoothie = { version = "0.20.0", optional = true }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"], optional = true }
+resvg = { version = "0.50.0", optional = true }
+url = { version = "2.5.9", optional = true }
+
+[features]
+# The desktop window. Tablet builds use `--no-default-features`.
+default = ["emulator", "clipper"]
+emulator = ["dep:minifb"]
+# `--clip <url>`: turns a web article into an EPUB. Runs on the computer, so
+# the tablet build leaves these libraries out.
+clipper = ["dep:dom_smoothie", "dep:image", "dep:resvg", "dep:url"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[profile.dev]
+# Layout and rasterisation are unbearably slow unoptimised; keep debug builds usable.
+opt-level = 2

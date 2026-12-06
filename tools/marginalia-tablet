@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# marginalia-tablet — use the reMarkable as a pen tablet for this computer.
+#
+# Wraps remarkable-mouse (`remouse`, https://github.com/Evidlo/remarkable_mouse),
+# which reads the pen over SSH, so nothing extra is installed on the tablet.
+#
+#   marginalia-tablet setup   check prerequisites and explain what's missing
+#   marginalia-tablet run     forward the pen now, until Ctrl-C
+#   marginalia-tablet watch   follow Marginalia's "Tablet mode": start forwarding when
+#                             it is switched on on the tablet, stop when you go back.
+#                             Also opens the board window (marginalia --board) whenever
+#                             a Board is open on the tablet; it closes when you leave it.
+#
+# Settings (environment variables):
+#   RM_HOST         tablet address              (default 10.11.99.1, the USB link)
+#   RM_USER         SSH user                    (default root)
+#   RM_KEY          SSH private key for remouse (default: the key ssh itself logs in with)
+#   RM_ORIENTATION  where the tablet's bottom edge points: right, left, top, bottom (default right)
+#   RM_MODE         fill (whole screen reachable), fit (whole tablet used), stretch (default fill)
+#   RM_MONITOR      which monitor to map onto, counting from 0 (default 0)
+#   RM_PRESSURE     1 = pressure via evdev/uinput (Linux; needed on Wayland), 0 = plain mouse
+#   RM_DATA_DIR     Marginalia's data folder on the tablet (default /home/root/.local/share/marginalia)
+#   REMOUSE_ARGS    extra remouse flags, e.g. "--threshold 400"
+set -euo pipefail
+
+readonly RM_HOST="${RM_HOST:-10.11.99.1}"
+readonly RM_USER="${RM_USER:-root}"
+readonly RM_ORIENTATION="${RM_ORIENTATION:-right}"
+readonly RM_MODE="${RM_MODE:-fill}"
+readonly RM_MONITOR="${RM_MONITOR:-0}"
+readonly RM_DATA_DIR="${RM_DATA_DIR:-/home/root/.local/share/marginalia}"
+readonly REMOUSE_ARGS="${REMOUSE_ARGS:-}"
+# Marginalia creates this while tablet mode is on (tablet_view.rs).
+readonly STATE_FILE="$RM_DATA_DIR/tablet-mode"
+# Marginalia creates this while a Board is open (board_view.rs).
+readonly BOARD_FILE="$RM_DATA_DIR/board-open"
+readonly MARGINALIA_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+readonly MARGINALIA_BINARY="$MARGINALIA_ROOT/target/release/marginalia"
+# Rewritten every poll while forwarding, so the tablet can show it's connected (tablet_link.rs).
+readonly LINK_FILE="$RM_DATA_DIR/tablet-link"
+readonly POLL_SECONDS=1
+readonly SSH_CONNECT_TIMEOUT=3
+readonly CONTROL_SOCKET="${XDG_RUNTIME_DIR:-/tmp}/marginalia-tablet-%r@%h:%p"
+# Used when the monitor size can't be read; only affects the outline drawn on the tablet.
+readonly FALLBACK_SCREEN_SIZE="1920 1080"
+# remouse with a pen-only virtual device, so hovering moves the cursor (see the file).
+readonly PEN_FORWARDER="$(dirname "$(readlink -f "$0")")/remouse-pen"
+
+default_pressure() {
+  [[ "$(uname -s)" == "Linux" ]] && echo 1 || echo 0
+}
+readonly RM_PRESSURE="${RM_PRESSURE:-$(default_pressure)}"
+
+log() { printf '[marginalia-tablet] %s\n' "$*" >&2; }
+
+# One persistent SSH connection is reused for every poll, so checking once a
+# second costs almost nothing on the tablet.
+tablet_ssh() {
+  ssh -o BatchMode=yes -o ConnectTimeout="$SSH_CONNECT_TIMEOUT" \
+      -o ControlMaster=auto -o ControlPath="$CONTROL_SOCKET" -o ControlPersist=60 \
+      ${RM_KEY:+-i "$RM_KEY"} "$RM_USER@$RM_HOST" "$@"
+}
+
+# remouse speaks SSH through paramiko, which ignores ~/.ssh/config defaults and
+# would otherwise ask for the root password. Hand it the key ssh logs in with.
+ssh_login_key() {
+  if [[ -n "${RM_KEY:-}" ]]; then
+    echo "$RM_KEY"
+    return
+  fi
+  ssh -v -o BatchMode=yes -o ConnectTimeout="$SSH_CONNECT_TIMEOUT" -o ControlPath=none \
+      "$RM_USER@$RM_HOST" true 2>&1 |
+    sed -n 's/^debug1: Server accepts key: \(.*\) [A-Z0-9-]* SHA256:.*/\1/p' | head -1
+}
+
+# Prints what is up on the tablet: "tablet-mode" and/or "board", nothing when
+# neither, or "unreachable". With a link line, also refreshes the link file.
+poll_tablet() {
+  local link_line="${1:-}"
+  local refresh=":"
+  [[ -n "$link_line" ]] && refresh="echo '$link_line' > '$LINK_FILE'"
+  tablet_ssh "if [ -e '$STATE_FILE' ]; then echo tablet-mode; $refresh; fi; [ -e '$BOARD_FILE' ] && echo board; true" 2>/dev/null ||
+    echo unreachable
+}
+
+BOARD_PID=""
+board_window_open() { [[ -n "$BOARD_PID" ]] && kill -0 "$BOARD_PID" 2>/dev/null; }
+
+build_board_window() {
+  log "building the board window"
+  cargo build --release --quiet --manifest-path "$MARGINALIA_ROOT/Cargo.toml"
+}
+
+# The window closes itself when the tablet leaves the board.
+open_board_window() {
+  board_window_open && return
+  log "a board is open on the tablet: opening the board window"
+  "$MARGINALIA_BINARY" --board "$RM_HOST" &
+  BOARD_PID=$!
+}
+
+clear_link() { tablet_ssh "rm -f '$LINK_FILE'" 2>/dev/null || true; }
+
+# The interpreter remouse was installed with also has screeninfo, which reads the monitor size.
+remouse_python() { head -1 "$(command -v remouse)" | sed 's/^#![[:space:]]*//'; }
+
+screen_size() {
+  local size
+  size="$("$(remouse_python)" -c '
+import sys
+from screeninfo import get_monitors
+monitor = get_monitors()[int(sys.argv[1])]
+print(monitor.width, monitor.height)' "$RM_MONITOR" 2>/dev/null)" || size=""
+  echo "${size:-$FALLBACK_SCREEN_SIZE}"
+}
+
+uinput_writable() { [[ -w /dev/uinput ]]; }
+
+needs_sudo() {
+  [[ "$RM_PRESSURE" == "1" && "$(id -u)" != "0" ]] && ! uinput_writable
+}
+
+# Fills REMOUSE_COMMAND; an array so paths with spaces survive.
+REMOUSE_COMMAND=()
+build_remouse_command() {
+  local key
+  key="$(ssh_login_key)"
+  if [[ "$RM_PRESSURE" == "1" ]]; then
+    REMOUSE_COMMAND=("$(remouse_python)" "$PEN_FORWARDER" --evdev)
+  else
+    REMOUSE_COMMAND=(remouse)
+  fi
+  REMOUSE_COMMAND+=(--address "$RM_HOST" --orientation "$RM_ORIENTATION" --mode "$RM_MODE" --monitor "$RM_MONITOR")
+  [[ -n "$key" ]] && REMOUSE_COMMAND+=(--key "$key")
+  # shellcheck disable=SC2206  # intentional word splitting of user-supplied flags
+  [[ -n "$REMOUSE_ARGS" ]] && REMOUSE_COMMAND+=($REMOUSE_ARGS)
+  if needs_sudo; then
+    # As documented by remarkable-mouse for --evdev.
+    REMOUSE_COMMAND=(sudo -n --preserve-env=USER,PATH env "${REMOUSE_COMMAND[@]}")
+  fi
+  return 0
+}
+
+require_remouse() {
+  if ! command -v remouse >/dev/null; then
+    log "remouse is not installed. Install it with:  uv tool install remarkable-mouse   (or: pipx install remarkable-mouse)"
+    exit 1
+  fi
+}
+
+prime_sudo() {
+  if needs_sudo; then
+    log "pen pressure needs access to /dev/uinput; asking for sudo once"
+    sudo -v
+  fi
+}
+
+cmd_setup() {
+  local ok=1
+  if command -v remouse >/dev/null; then log "ok: remouse found at $(command -v remouse)"; else ok=0; log "missing: remouse  ->  uv tool install remarkable-mouse"; fi
+  case "$(poll_tablet)" in
+    unreachable) ok=0; log "missing: key-based SSH to $RM_USER@$RM_HOST  ->  ssh-copy-id $RM_USER@$RM_HOST  (password: Settings > Help > Copyrights and licenses on the tablet)" ;;
+    *) log "ok: SSH to $RM_USER@$RM_HOST works with key $(ssh_login_key)" ;;
+  esac
+  if [[ "$RM_PRESSURE" == "1" ]]; then
+    if uinput_writable || [[ "$(id -u)" == "0" ]]; then
+      log "ok: /dev/uinput is writable, pressure works without sudo"
+    else
+      log "note: pressure needs /dev/uinput; this script will use sudo. To avoid sudo, add a udev rule:"
+      log "      KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\"   and add yourself to the 'input' group"
+    fi
+  fi
+  [[ "${XDG_SESSION_TYPE:-}" == "wayland" && "$RM_PRESSURE" != "1" ]] && log "warning: on Wayland the plain-mouse mode may not move the cursor; keep RM_PRESSURE=1"
+  command -v remouse >/dev/null && log "screen: $(screen_size) (monitor $RM_MONITOR), tablet held with its bottom edge to the $RM_ORIENTATION, mode $RM_MODE"
+  build_remouse_command
+  log "remouse will run as: ${REMOUSE_COMMAND[*]}"
+  [[ "$ok" == "1" ]] && log "ready" || exit 1
+}
+
+cmd_run() {
+  require_remouse
+  prime_sudo
+  build_remouse_command
+  log "forwarding the pen from $RM_HOST (Ctrl-C to stop)"
+  exec "${REMOUSE_COMMAND[@]}"
+}
+
+REMOUSE_PID=""
+
+forwarding() { [[ -n "$REMOUSE_PID" ]] && kill -0 "$REMOUSE_PID" 2>/dev/null; }
+
+start_forwarding() {
+  forwarding && return
+  log "tablet mode on: starting remouse"
+  build_remouse_command
+  "${REMOUSE_COMMAND[@]}" &
+  REMOUSE_PID=$!
+}
+
+stop_forwarding() {
+  [[ -z "$REMOUSE_PID" ]] && return
+  log "tablet mode off: stopping remouse"
+  kill "$REMOUSE_PID" 2>/dev/null || true
+  wait "$REMOUSE_PID" 2>/dev/null || true
+  REMOUSE_PID=""
+  clear_link
+}
+
+cmd_watch() {
+  require_remouse
+  prime_sudo
+  trap 'stop_forwarding; exit 0' INT TERM
+  local link_line
+  link_line="$RM_ORIENTATION $RM_MODE $(screen_size)"
+  build_board_window
+  log "watching $RM_USER@$RM_HOST for Marginalia's tablet mode and boards (screen: ${link_line#* * })"
+  local last=""
+  while true; do
+    local state
+    # Only claim "connected" while remouse is actually running.
+    if forwarding; then state="$(poll_tablet "$link_line")"; else state="$(poll_tablet)"; fi
+    [[ "$state" != "$last" && "$state" == "unreachable" ]] && log "tablet not reachable; waiting for it"
+    if [[ "$state" == *tablet-mode* ]]; then start_forwarding; else stop_forwarding; fi
+    [[ "$state" == *board* ]] && open_board_window
+    # Keep the sudo timestamp fresh so restarts never need a password prompt.
+    needs_sudo && sudo -n -v 2>/dev/null || true
+    # If remouse died (e.g. cable unplugged) while still in tablet mode, retry next poll.
+    forwarding || REMOUSE_PID=""
+    last="$state"
+    sleep "$POLL_SECONDS"
+  done
+}
+
+case "${1:-}" in
+  setup) cmd_setup ;;
+  run) cmd_run ;;
+  watch) cmd_watch ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

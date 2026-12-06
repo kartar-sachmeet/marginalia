@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# marginalia-board — the computer's window onto the board open on the tablet.
+#
+#   marginalia-board            open the window (it connects when a board is open)
+#
+# Write with the mouse (right button erases, wheel scrolls), 1–6 pick a color,
+# Ctrl+V pastes a picture, Ctrl+Z undoes, Delete removes the picture under the
+# mouse, Shift+drag moves one, R records the board and microphone to
+# ~/Videos/Marginalia.
+#
+#   RM_HOST  tablet address (default 10.11.99.1)
+set -euo pipefail
+
+readonly ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+readonly RM_HOST="${RM_HOST:-10.11.99.1}"
+
+cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
+exec "$ROOT/target/release/marginalia" --board "$RM_HOST"

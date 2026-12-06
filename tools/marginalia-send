@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# marginalia-send — save web articles to the tablet.
+#
+#   marginalia-send <url> [<url> ...]   clean up each page and send it
+#   marginalia-send --sync              send articles saved while the tablet was away
+#
+# Each page is cleaned up on this computer (`marginalia --clip`): the article's
+# text, photos, charts and tables stay; menus, ads, share bars and the like go.
+# It is saved as an EPUB in the local library and copied to the tablet, where
+# it appears in "Web articles" within a few seconds (Marginalia need not restart).
+#
+#   RM_HOST  tablet address (default 10.11.99.1)
+set -euo pipefail
+
+readonly ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+readonly RM_HOST="${RM_HOST:-10.11.99.1}"
+readonly SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5)
+readonly BINARY="$ROOT/target/release/marginalia"
+# Same layout on both ends: <data dir>/books/articles (see library/store.rs).
+readonly LOCAL_ARTICLES="${MARGINALIA_HOME:-$HOME/.local/share/marginalia}/books/articles"
+readonly TABLET_ARTICLES=/home/root/.local/share/marginalia/books/articles
+
+log() { printf '[marginalia-send] %s\n' "$*" >&2; }
+tablet() { ssh "${SSH_OPTS[@]}" "root@$RM_HOST" "$@" 2>/dev/null; }
+tablet_reachable() { tablet true; }
+
+build() {
+  log "building the clipper (first time takes a minute)"
+  cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
+}
+
+# Copies under a temporary name, then renames, so the tablet never imports half a file.
+send_file() {
+  local file="$1" name
+  name="$(basename "$file")"
+  tablet "mkdir -p '$TABLET_ARTICLES'"
+  scp -q -O "${SSH_OPTS[@]}" "$file" "root@$RM_HOST:$TABLET_ARTICLES/.$name.part"
+  tablet "mv '$TABLET_ARTICLES/.$name.part' '$TABLET_ARTICLES/$name'"
+  log "sent $name"
+}
+
+clip() {
+  local url="$1" output path
+  log "clipping $url"
+  if ! output="$("$BINARY" --clip "$url")"; then
+    log "could not clip $url"
+    return 1
+  fi
+  # The clipper prints a summary, then the EPUB's path on the last line.
+  printf '%s\n' "$output" | sed '$d' >&2
+  path="$(printf '%s\n' "$output" | tail -n 1)"
+  if tablet_reachable; then
+    send_file "$path"
+  else
+    log "tablet not reachable; saved locally. Run 'marginalia-send --sync' once it's connected."
+  fi
+}
+
+sync_articles() {
+  tablet_reachable || { log "tablet not reachable at $RM_HOST"; exit 1; }
+  local on_tablet file sent=0
+  on_tablet="$(tablet "ls '$TABLET_ARTICLES' 2>/dev/null" || true)"
+  shopt -s nullglob
+  for file in "$LOCAL_ARTICLES"/*.epub; do
+    if ! grep -qxF "$(basename "$file")" <<<"$on_tablet"; then
+      send_file "$file"
+      sent=$((sent + 1))
+    fi
+  done
+  log "$sent article(s) sent"
+}
+
+case "${1:-}" in
+  "" | -h | --help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  --sync) sync_articles ;;
+  *)
+    build
+    failed=0
+    for url in "$@"; do clip "$url" || failed=1; done
+    exit "$failed"
+    ;;
+esac

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Install and run Marginalia on a reMarkable 2 over SSH.
+#
+#   marginalia-device deploy        build (tools/build-device) and copy to the tablet
+#   marginalia-device start [secs] [trace]
+#                                   stop the stock UI and run Marginalia; optional time
+#                                   limit (0 = none) and display latency tracing
+#   marginalia-device stop          quit Marginalia (the stock UI comes back)
+#   marginalia-device log           show Marginalia's log from the tablet
+#   marginalia-device push-config   copy ~/.config/marginalia/config.json (AI keys) to the tablet
+#
+#   RM_HOST  tablet address (default 10.11.99.1)
+set -euo pipefail
+
+readonly ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+readonly RM_HOST="${RM_HOST:-10.11.99.1}"
+readonly INSTALL_DIR=/home/root/marginalia
+readonly BUILD_DIR="$ROOT/target/rm2"
+readonly SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5)
+readonly FILES=(marginalia marginalia-display run-on-tablet.sh)
+# The same file the emulator reads; it holds API keys, so it stays private on both ends.
+readonly LOCAL_CONFIG="$HOME/.config/marginalia/config.json"
+readonly TABLET_CONFIG_DIR=/home/root/.config/marginalia
+
+tablet() { ssh "${SSH_OPTS[@]}" "root@$RM_HOST" "$@"; }
+
+source_of() {
+  case "$1" in
+    run-on-tablet.sh) echo "$ROOT/device/run-on-tablet.sh" ;;
+    *) echo "$BUILD_DIR/$1" ;;
+  esac
+}
+
+cmd_deploy() {
+  "$ROOT/tools/build-device"
+  tablet "mkdir -p $INSTALL_DIR"
+  # Copy under temporary names, then rename: never half-overwrite a running binary.
+  local file
+  for file in "${FILES[@]}"; do
+    scp -q -O "${SSH_OPTS[@]}" "$(source_of "$file")" "root@$RM_HOST:$INSTALL_DIR/.$file.new"
+  done
+  tablet "cd $INSTALL_DIR && for f in ${FILES[*]}; do chmod +x .\$f.new && mv .\$f.new \$f; done && ls -la"
+}
+
+# Seconds to wait for a previous run to hand the screen back to the stock UI.
+readonly STOP_WAIT_SECONDS=15
+
+# Two runs at once fight over the e-ink framebuffer and both end, so a new run
+# first stops the old one and waits until its script has finished restoring xochitl.
+stop_previous_run() {
+  tablet "killall marginalia 2>/dev/null
+    for _ in \$(seq $STOP_WAIT_SECONDS); do ps | grep -q '[r]un-on-tablet' || exit 0; sleep 1; done
+    exit 1" || echo "warning: the previous run did not finish within ${STOP_WAIT_SECONDS}s" >&2
+}
+
+cmd_start() {
+  local limit="${1:-0}" trace="${2:-}"
+  stop_previous_run
+  # setsid + nohup: keeps running (and restores the stock UI) even if SSH drops.
+  tablet "setsid nohup $INSTALL_DIR/run-on-tablet.sh $limit $trace >/dev/null 2>&1 < /dev/null &"
+  echo "started on $RM_HOST (time limit: ${limit}s, 0 = none); swipe down with three fingers and tap Exit to leave"
+}
+
+cmd_stop() { tablet "killall marginalia 2>/dev/null; true"; }
+cmd_log() { tablet "cat $INSTALL_DIR/marginalia.log"; }
+
+cmd_push_config() {
+  [[ -f "$LOCAL_CONFIG" ]] || { echo "no $LOCAL_CONFIG; create it first (see README, AI setup)" >&2; exit 1; }
+  # Catch a stray comma before the tablet quietly ignores the file; jq reports only the position.
+  if command -v jq >/dev/null && ! jq empty "$LOCAL_CONFIG" 2>/dev/null; then
+    echo "$LOCAL_CONFIG is not valid JSON; fix it and try again" >&2
+    exit 1
+  fi
+  tablet "mkdir -p $TABLET_CONFIG_DIR && chmod 700 $TABLET_CONFIG_DIR"
+  scp -q -O "${SSH_OPTS[@]}" "$LOCAL_CONFIG" "root@$RM_HOST:$TABLET_CONFIG_DIR/.config.json.new"
+  tablet "cd $TABLET_CONFIG_DIR && chmod 600 .config.json.new && mv .config.json.new config.json"
+  echo "copied AI settings to the tablet; Marginalia reads them when it next starts"
+}
+
+case "${1:-}" in
+  deploy) cmd_deploy ;;
+  start) cmd_start "${2:-0}" "${3:-}" ;;
+  stop) cmd_stop ;;
+  log) cmd_log ;;
+  push-config) cmd_push_config ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

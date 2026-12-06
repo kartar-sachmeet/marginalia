@@ -1,0 +1,714 @@
+//! The home screen, laid out like the stock launcher (firmware 3.x): a top bar
+//! with the menu button, the title and the create buttons; folders as a strip
+//! of chips, led by an Ebooks chip that holds every book; and notebooks
+//! straight below as a grid of covers. The collections (favorites, ebooks, …),
+//! tablet mode and exit live in a drawer behind the menu button.
+
+use super::page_render::thumbnail;
+use crate::board::paint::{Painter, View, PAPER};
+use super::theme::*;
+use super::widgets::{draw_menu, hline, icon_button, menu_rows, text_button, vline};
+use super::{Action, UiContext};
+use crate::config::{self, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::geometry::{Point, Rect};
+use crate::gfx::icons::{draw_icon, Icon};
+use crate::gfx::text::Align;
+use crate::gfx::{Canvas, Face, Gray, TextRenderer};
+use crate::input::{classify_swipe, InputEvent, Key, Phase, SwipeDirection};
+use crate::library::covers::Covers;
+use crate::library::{DocumentKind, DocumentMeta, ItemId, Library, NotebookContent, Template};
+use std::collections::HashMap;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    MyFiles,
+    Favorites,
+    Notebooks,
+    Ebooks,
+    AiNotes,
+    QuickNotes,
+}
+
+const SECTIONS: [(Section, &str, Icon); 6] = [
+    (Section::MyFiles, "My files", Icon::Folder),
+    (Section::Favorites, "Favorites", Icon::Star),
+    (Section::Notebooks, "Notebooks", Icon::Notebook),
+    (Section::Ebooks, "Ebooks", Icon::Book),
+    (Section::AiNotes, "AI notes", Icon::Sparkle),
+    (Section::QuickNotes, "Quick notes", Icon::QuickNote),
+];
+
+#[derive(Debug, Clone, PartialEq)]
+enum Card {
+    Folder(ItemId),
+    Document(ItemId),
+    /// A collection shown as a folder, like the Ebooks chip at home.
+    Collection(Section),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Menu {
+    Create,
+    Item(Card),
+    MoveTo(ItemId),
+    ConfirmDelete(Card),
+}
+
+const CREATE_OPTIONS: [&str; 5] = ["Notebook", "Quick note", "AI note", "Board", "Folder"];
+/// The create menu's "Board" row: a board shared live with the computer.
+const CREATE_BOARD: usize = 3;
+
+const GRID_COLUMNS: usize = 4;
+const GRID_ROWS: usize = 3;
+const CARDS_PER_PAGE: usize = GRID_COLUMNS * GRID_ROWS;
+const GRID_GAP: f32 = 40.0;
+const CARD_TITLE_HEIGHT: f32 = 76.0;
+const PAGER_HEIGHT: f32 = 100.0;
+const MENU_WIDTH: f32 = 420.0;
+const MENU_ROW_HEIGHT: f32 = 80.0;
+const SIDEBAR_TOP: f32 = 180.0;
+const SIDEBAR_INSET: f32 = 20.0;
+const MAX_MOVE_TARGETS: usize = 14;
+const FOLDER_CHIP_HEIGHT: f32 = 84.0;
+const FOLDER_CHIP_GAP: f32 = 20.0;
+/// Folders beyond these chip rows appear as cards at the start of the grid.
+const MAX_FOLDER_CHIP_ROWS: usize = 2;
+const FOLDER_CHIP_ICON: f32 = 40.0;
+const TOP_BAR_GAP: f32 = 16.0;
+const SORT_BUTTON_WIDTH: f32 = 170.0;
+/// The reading-progress bar along the bottom of a book's cover.
+const PROGRESS_BAR_HEIGHT: f32 = 8.0;
+const HOME_TITLE: &str = "Marginalia";
+
+/// Where things sit for the current folder: chips for its folders, then the grid.
+struct Layout {
+    chips: Vec<(Rect, Card)>,
+    grid_top: f32,
+    cards: Vec<Card>,
+}
+
+pub struct LibraryView {
+    drawer_open: bool,
+    section: Section,
+    folder: Option<ItemId>,
+    page: usize,
+    menu: Option<Menu>,
+    press: Option<(Point, Instant, Option<Card>)>,
+    thumbnails: HashMap<ItemId, (u64, Canvas)>,
+    covers: Covers,
+}
+
+impl LibraryView {
+    pub fn new() -> Self {
+        Self { drawer_open: false, section: Section::MyFiles, folder: None, page: 0, menu: None, press: None, thumbnails: HashMap::new(), covers: Covers::new(config::covers_dir()) }
+    }
+
+    // ----- content ------------------------------------------------------------
+
+    fn cards(&self, library: &Library) -> Vec<Card> {
+        let documents = |filter: &dyn Fn(&DocumentMeta) -> bool| -> Vec<Card> {
+            library.documents_where(filter).into_iter().map(|d| Card::Document(d.id.clone())).collect()
+        };
+        match self.section {
+            Section::MyFiles | Section::QuickNotes => {
+                let folder = self.folder.as_deref();
+                // At home, books live behind the Ebooks chip rather than among the notebooks.
+                let at_home = self.is_home();
+                let shown_here = |d: &DocumentMeta| d.parent.as_deref() == folder && !(at_home && is_ebook(d));
+                let ebooks = at_home.then_some(Card::Collection(Section::Ebooks));
+                ebooks
+                    .into_iter()
+                    .chain(library.subfolders(folder).into_iter().map(|f| Card::Folder(f.id.clone())))
+                    .chain(documents(&shown_here))
+                    .collect()
+            }
+            Section::Favorites => documents(&|d| d.favorite),
+            Section::Notebooks => documents(&|d| matches!(d.kind, DocumentKind::Notebook | DocumentKind::QuickNote)),
+            Section::Ebooks => documents(&is_ebook),
+            Section::AiNotes => documents(&|d| d.kind == DocumentKind::AiNote),
+        }
+    }
+
+    /// Folders get chips in folder views; everything else is a card.
+    fn layout(&self, library: &Library) -> Layout {
+        let mut cards = self.cards(library);
+        let chip_slots = if matches!(self.section, Section::MyFiles | Section::QuickNotes) { GRID_COLUMNS * MAX_FOLDER_CHIP_ROWS } else { 0 };
+        let folder_count = cards.iter().take_while(|card| !matches!(card, Card::Document(_))).count().min(chip_slots);
+        let chips: Vec<(Rect, Card)> = cards.drain(..folder_count).enumerate().map(|(index, card)| (Self::chip_rect(index), card)).collect();
+        let chip_rows = chips.len().div_ceil(GRID_COLUMNS);
+        let grid_top = TOPBAR_HEIGHT + chip_rows as f32 * (FOLDER_CHIP_HEIGHT + FOLDER_CHIP_GAP);
+        Layout { chips, grid_top, cards }
+    }
+
+    fn column_width() -> f32 {
+        (SCREEN_WIDTH as f32 - (GRID_COLUMNS as f32 + 1.0) * GRID_GAP) / GRID_COLUMNS as f32
+    }
+
+    fn chip_rect(index: usize) -> Rect {
+        let (col, row) = (index % GRID_COLUMNS, index / GRID_COLUMNS);
+        let x = GRID_GAP + col as f32 * (Self::column_width() + GRID_GAP);
+        let y = TOPBAR_HEIGHT + FOLDER_CHIP_GAP + row as f32 * (FOLDER_CHIP_HEIGHT + FOLDER_CHIP_GAP);
+        Rect::new(x, y, Self::column_width(), FOLDER_CHIP_HEIGHT)
+    }
+
+    /// At the top level of My files the screen is titled after the app, as the
+    /// stock launcher's home is; elsewhere after the collection or folder.
+    fn is_home(&self) -> bool {
+        self.section == Section::MyFiles && self.folder.is_none()
+    }
+
+    fn title(&self, library: &Library) -> String {
+        if self.is_home() {
+            return HOME_TITLE.to_owned();
+        }
+        let section = section_name(self.section);
+        match (self.section, &self.folder) {
+            (Section::MyFiles, Some(folder)) => format!("My files › {}", library.path_names(Some(folder)).join(" › ")),
+            _ => section.to_owned(),
+        }
+    }
+
+    // ----- geometry -----------------------------------------------------------
+
+    fn sidebar_item(index: usize) -> Rect {
+        Rect::new(SIDEBAR_INSET, SIDEBAR_TOP + index as f32 * SIDEBAR_ITEM_HEIGHT, SIDEBAR_WIDTH - 2.0 * SIDEBAR_INSET, SIDEBAR_ITEM_HEIGHT - 8.0)
+    }
+
+    fn tablet_mode_item() -> Rect {
+        Self::sidebar_item(SECTIONS.len() + 1)
+    }
+
+    fn exit_item() -> Rect {
+        Self::sidebar_item(SECTIONS.len() + 2)
+    }
+
+    fn drawer_rect() -> Rect {
+        Rect::new(0.0, 0.0, SIDEBAR_WIDTH, SCREEN_HEIGHT as f32)
+    }
+
+    fn content_area() -> Rect {
+        Rect::new(0.0, TOPBAR_HEIGHT, SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32 - TOPBAR_HEIGHT)
+    }
+
+    fn menu_button() -> Rect {
+        Rect::new(TOP_BAR_GAP, (TOPBAR_HEIGHT - TOOL_BUTTON_SIZE) / 2.0, TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE)
+    }
+
+    fn top_button(slot_from_right: usize) -> Rect {
+        const GAP: f32 = 16.0;
+        let x = SCREEN_WIDTH as f32 - GAP - (slot_from_right as f32 + 1.0) * (TOOL_BUTTON_SIZE + GAP);
+        Rect::new(x, (TOPBAR_HEIGHT - TOOL_BUTTON_SIZE) / 2.0, TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE)
+    }
+
+    fn create_button() -> Rect {
+        Self::top_button(0)
+    }
+
+    fn quick_note_button() -> Rect {
+        Self::top_button(1)
+    }
+
+    /// Cycles the sort order; left of the quick-note button.
+    fn sort_button() -> Rect {
+        let quick_note = Self::quick_note_button();
+        Rect::new(quick_note.x - TOP_BAR_GAP - SORT_BUTTON_WIDTH, quick_note.y, SORT_BUTTON_WIDTH, quick_note.h)
+    }
+
+    fn up_button() -> Rect {
+        Self::menu_button().translate(TOOL_BUTTON_SIZE + TOP_BAR_GAP, 0.0)
+    }
+
+    fn card_rect(grid_top: f32, slot: usize) -> Rect {
+        let available = SCREEN_HEIGHT as f32 - grid_top - PAGER_HEIGHT - GRID_GAP;
+        let height = available / GRID_ROWS as f32 - GRID_GAP;
+        let (col, row) = (slot % GRID_COLUMNS, slot / GRID_COLUMNS);
+        Rect::new(GRID_GAP + col as f32 * (Self::column_width() + GRID_GAP), grid_top + GRID_GAP + row as f32 * (height + GRID_GAP), Self::column_width(), height)
+    }
+
+    fn pager_button(next: bool) -> Rect {
+        let area = Self::content_area();
+        let y = area.bottom() - PAGER_HEIGHT + (PAGER_HEIGHT - TOOL_BUTTON_SIZE) / 2.0;
+        let center = area.center().x;
+        let x = if next { center + 120.0 } else { center - 120.0 - TOOL_BUTTON_SIZE };
+        Rect::new(x, y, TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE)
+    }
+
+    fn menu_origin(&self) -> Point {
+        let anchor = Self::create_button();
+        Point::new(anchor.right() - MENU_WIDTH, anchor.bottom() + 16.0)
+    }
+
+    fn menu_layout(&self, menu: &Menu, library: &Library) -> (Vec<Rect>, Vec<String>) {
+        let labels: Vec<String> = match menu {
+            Menu::Create => CREATE_OPTIONS.iter().map(|s| s.to_string()).collect(),
+            Menu::Item(Card::Folder(_)) => vec!["Open".into(), "Delete folder".into()],
+            Menu::Item(Card::Collection(_)) => vec!["Open".into()],
+            Menu::Item(Card::Document(id)) => {
+                let favorite = library.document(id).is_some_and(|d| d.favorite);
+                vec![
+                    "Open".into(),
+                    if favorite { "Remove from favorites" } else { "Add to favorites" }.into(),
+                    "Move to…".into(),
+                    "Delete".into(),
+                ]
+            }
+            Menu::MoveTo(_) => self.move_targets(library).into_iter().map(|(_, name)| name).collect(),
+            Menu::ConfirmDelete(_) => vec!["Tap to confirm delete".into(), "Cancel".into()],
+        };
+        let origin = match menu {
+            Menu::Create => self.menu_origin(),
+            _ => {
+                let area = Self::content_area();
+                let height = labels.len() as f32 * MENU_ROW_HEIGHT;
+                Point::new(area.center().x - MENU_WIDTH / 2.0, (area.center().y - height / 2.0).max(TOPBAR_HEIGHT))
+            }
+        };
+        (menu_rows(origin, MENU_WIDTH, labels.len(), MENU_ROW_HEIGHT), labels)
+    }
+
+    fn move_targets(&self, library: &Library) -> Vec<(Option<ItemId>, String)> {
+        let mut targets = vec![(None, "My files".to_owned())];
+        let mut folders: Vec<_> = library.folders.iter().map(|f| (Some(f.id.clone()), library.path_names(Some(&f.id)).join(" › "))).collect();
+        folders.sort_by(|a, b| a.1.cmp(&b.1));
+        targets.extend(folders.into_iter().take(MAX_MOVE_TARGETS));
+        targets
+    }
+
+    // ----- input --------------------------------------------------------------
+
+    pub fn handle(&mut self, event: &InputEvent, ctx: &mut UiContext) -> Action {
+        match *event {
+            InputEvent::Key(Key::Right) | InputEvent::Swipe { direction: SwipeDirection::Forward } => self.turn_page(SwipeDirection::Forward, ctx),
+            InputEvent::Key(Key::Left) | InputEvent::Swipe { direction: SwipeDirection::Backward } => self.turn_page(SwipeDirection::Backward, ctx),
+            InputEvent::Pen { phase: Phase::Down, pos, .. } => self.press(pos, ctx),
+            InputEvent::Pen { phase: Phase::Up, pos, .. } => self.release(pos, ctx),
+            _ => Action::None,
+        }
+    }
+
+    fn turn_page(&mut self, direction: SwipeDirection, ctx: &UiContext) -> Action {
+        let pages = self.layout(&ctx.library).cards.len().div_ceil(CARDS_PER_PAGE).max(1);
+        match direction {
+            SwipeDirection::Forward if self.page + 1 < pages => self.page += 1,
+            SwipeDirection::Backward if self.page > 0 => self.page -= 1,
+            _ => return Action::None,
+        }
+        Action::Redraw
+    }
+
+    /// A folder chip or a grid card under `pos`.
+    fn card_at(&self, pos: Point, library: &Library) -> Option<Card> {
+        let layout = self.layout(library);
+        if let Some((_, card)) = layout.chips.iter().find(|(rect, _)| rect.contains(pos)) {
+            return Some(card.clone());
+        }
+        let first = self.page * CARDS_PER_PAGE;
+        (0..CARDS_PER_PAGE).find(|&slot| Self::card_rect(layout.grid_top, slot).contains(pos)).and_then(|slot| layout.cards.get(first + slot).cloned())
+    }
+
+    /// A press while the drawer is open: pick from it, or close it.
+    fn press_drawer(&mut self, pos: Point, ctx: &mut UiContext) -> Action {
+        self.drawer_open = false;
+        for (index, (section, _, _)) in SECTIONS.iter().enumerate() {
+            if Self::sidebar_item(index).contains(pos) {
+                self.section = *section;
+                self.folder = (*section == Section::QuickNotes).then(|| ctx.library.quick_notes_folder());
+                self.page = 0;
+                return Action::Redraw;
+            }
+        }
+        if Self::tablet_mode_item().contains(pos) {
+            return Action::EnterTabletMode;
+        }
+        if Self::exit_item().contains(pos) {
+            return Action::Exit;
+        }
+        Action::Redraw
+    }
+
+    fn press(&mut self, pos: Point, ctx: &mut UiContext) -> Action {
+        if let Some(menu) = self.menu.take() {
+            return self.choose_from_menu(menu, pos, ctx);
+        }
+        if self.drawer_open {
+            return self.press_drawer(pos, ctx);
+        }
+        if Self::menu_button().contains(pos) {
+            self.drawer_open = true;
+            return Action::Redraw;
+        }
+        if Self::create_button().contains(pos) {
+            self.menu = Some(Menu::Create);
+            return Action::Redraw;
+        }
+        if Self::quick_note_button().contains(pos) {
+            return self.create(1, ctx);
+        }
+        if Self::sort_button().contains(pos) {
+            ctx.library.sort = ctx.library.sort.next();
+            ctx.save_library();
+            self.page = 0;
+            return Action::Redraw;
+        }
+        if !self.is_home() && Self::up_button().contains(pos) {
+            self.go_up(&ctx.library);
+            return Action::Redraw;
+        }
+        let pages = self.layout(&ctx.library).cards.len().div_ceil(CARDS_PER_PAGE).max(1);
+        if Self::pager_button(false).contains(pos) && self.page > 0 {
+            self.page -= 1;
+            return Action::Redraw;
+        }
+        if Self::pager_button(true).contains(pos) && self.page + 1 < pages {
+            self.page += 1;
+            return Action::Redraw;
+        }
+        let card = self.card_at(pos, &ctx.library);
+        self.press = Some((pos, Instant::now(), card));
+        Action::None
+    }
+
+    fn release(&mut self, pos: Point, ctx: &mut UiContext) -> Action {
+        let Some((start, _, card)) = self.press.take() else { return Action::None };
+        if let Some(direction) = classify_swipe(start, pos) {
+            return self.turn_page(direction, ctx);
+        }
+        let Some(card) = card else { return Action::None };
+        if start.distance_to(pos) > TAP_SLOP_PX * 2.0 {
+            return Action::None;
+        }
+        self.open(card, ctx)
+    }
+
+    /// Up one folder in My files; from anywhere else, back home.
+    fn go_up(&mut self, library: &Library) {
+        self.folder = match (self.section, self.folder.as_deref()) {
+            (Section::MyFiles, Some(id)) => library.folder(id).and_then(|f| f.parent.clone()),
+            _ => None,
+        };
+        self.section = Section::MyFiles;
+        self.page = 0;
+    }
+
+    fn open(&mut self, card: Card, ctx: &mut UiContext) -> Action {
+        match card {
+            Card::Folder(id) => {
+                if self.section != Section::QuickNotes {
+                    self.section = Section::MyFiles;
+                }
+                self.folder = Some(id);
+                self.page = 0;
+                let _ = ctx;
+                Action::Redraw
+            }
+            Card::Document(id) => Action::Open(id),
+            Card::Collection(section) => {
+                self.section = section;
+                self.folder = None;
+                self.page = 0;
+                Action::Redraw
+            }
+        }
+    }
+
+    pub fn tick(&mut self) -> Action {
+        if self.covers.poll() {
+            return Action::Redraw;
+        }
+        let Some((_, started, Some(card))) = &self.press else { return Action::None };
+        if started.elapsed().as_millis() < LONG_PRESS_MS {
+            return Action::None;
+        }
+        self.menu = Some(Menu::Item(card.clone()));
+        self.press = None;
+        Action::Redraw
+    }
+
+    fn choose_from_menu(&mut self, menu: Menu, pos: Point, ctx: &mut UiContext) -> Action {
+        let (rows, _) = self.menu_layout(&menu, &ctx.library);
+        let Some(index) = rows.iter().position(|r| r.contains(pos)) else { return Action::Redraw };
+        match menu {
+            Menu::Create => return self.create(index, ctx),
+            Menu::Item(card) => match (index, &card) {
+                (0, _) => return self.open(card, ctx),
+                (1, Card::Folder(_)) | (3, Card::Document(_)) => self.menu = Some(Menu::ConfirmDelete(card)),
+                (1, Card::Document(id)) => {
+                    if let Some(doc) = ctx.library.document_mut(id) {
+                        doc.favorite = !doc.favorite;
+                    }
+                    ctx.save_library();
+                }
+                (2, Card::Document(id)) => self.menu = Some(Menu::MoveTo(id.clone())),
+                _ => {}
+            },
+            Menu::MoveTo(id) => {
+                if let Some((target, _)) = self.move_targets(&ctx.library).into_iter().nth(index) {
+                    ctx.library.move_document(&id, target);
+                    ctx.save_library();
+                }
+            }
+            Menu::ConfirmDelete(card) if index == 0 => {
+                match card {
+                    Card::Folder(id) => ctx.library.remove_folder(&id),
+                    Card::Document(id) => {
+                        ctx.library.remove_document(&id);
+                        ctx.store.delete_document_files(&id);
+                        self.thumbnails.remove(&id);
+                    }
+                    Card::Collection(_) => {}
+                }
+                ctx.save_library();
+            }
+            Menu::ConfirmDelete(_) => {}
+        }
+        Action::Redraw
+    }
+
+    /// Creates one of `CREATE_OPTIONS` in the current folder and opens it.
+    fn create(&mut self, option: usize, ctx: &mut UiContext) -> Action {
+        let here = if self.section == Section::MyFiles { self.folder.clone() } else { None };
+        let (base, kind, template, parent) = match option {
+            0 => ("Notebook", DocumentKind::Notebook, Template::Lined, here),
+            1 => ("Quick note", DocumentKind::QuickNote, Template::Blank, Some(ctx.library.quick_notes_folder())),
+            2 => ("AI note", DocumentKind::AiNote, Template::Blank, here),
+            CREATE_BOARD => {
+                let name = ctx.library.next_name("Board");
+                let id = ctx.library.create_document(&name, DocumentKind::Board, here);
+                ctx.save_library();
+                return Action::Open(id);
+            }
+            _ => {
+                let name = format!("Folder {}", ctx.library.folders.len() + 1);
+                ctx.library.create_folder(&name, here);
+                ctx.save_library();
+                return Action::Redraw;
+            }
+        };
+        let name = ctx.library.next_name(base);
+        let id = ctx.library.create_document(&name, kind, parent);
+        if let Err(error) = ctx.store.save_notebook(&id, &NotebookContent::with_one_page(template)) {
+            eprintln!("marginalia: could not create {name}: {error}");
+        }
+        ctx.save_library();
+        Action::Open(id)
+    }
+
+    // ----- drawing ------------------------------------------------------------
+
+    pub fn draw(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
+        canvas.clear(Gray::WHITE);
+        self.draw_top_bar(canvas, ctx);
+        self.draw_grid(canvas, ctx);
+        if self.drawer_open {
+            self.draw_drawer(canvas, &mut ctx.text);
+        }
+        if let Some(menu) = &self.menu {
+            let (rows, labels) = self.menu_layout(menu, &ctx.library);
+            draw_menu(canvas, &mut ctx.text, &rows, &labels, None);
+        }
+    }
+
+    fn draw_drawer(&self, canvas: &mut Canvas, text: &mut TextRenderer) {
+        const BRAND_TOP: f32 = 60.0;
+        const SHADOW_WIDTH: f32 = 6.0;
+        let drawer = Self::drawer_rect();
+        canvas.fill_rect(Rect::new(drawer.right(), 0.0, SHADOW_WIDTH, drawer.h), Gray::LIGHT);
+        canvas.fill_rect(drawer, Gray::WHITE);
+        vline(canvas, drawer.right(), 0.0, drawer.h, Gray::BLACK);
+        let brand = Rect::new(SIDEBAR_INSET * 2.0, BRAND_TOP, SIDEBAR_WIDTH, TITLE_FONT_PX * 1.5);
+        text.draw_label(canvas, Face::SerifBold, TITLE_FONT_PX, brand, HOME_TITLE, Gray::BLACK, Align::Left);
+        let items = SECTIONS.iter().map(|(section, name, icon)| (*section == self.section, *name, *icon));
+        for (index, (selected, name, icon)) in items.enumerate() {
+            draw_sidebar_entry(canvas, text, Self::sidebar_item(index), icon, name, selected);
+        }
+        let divider_y = Self::sidebar_item(SECTIONS.len()).center().y;
+        hline(canvas, SIDEBAR_INSET, divider_y, SIDEBAR_WIDTH - 2.0 * SIDEBAR_INSET, Gray::LIGHT);
+        draw_sidebar_entry(canvas, text, Self::tablet_mode_item(), Icon::Pen, "Tablet mode", false);
+        draw_sidebar_entry(canvas, text, Self::exit_item(), Icon::Back, "Exit", false);
+    }
+
+    fn draw_top_bar(&self, canvas: &mut Canvas, ctx: &mut UiContext) {
+        hline(canvas, 0.0, TOPBAR_HEIGHT, SCREEN_WIDTH as f32, Gray::LIGHT);
+        icon_button(canvas, Self::menu_button(), Icon::Menu, self.drawer_open);
+        let mut left = Self::menu_button().right() + TOP_BAR_GAP;
+        if !self.is_home() {
+            icon_button(canvas, Self::up_button(), Icon::Back, false);
+            left = Self::up_button().right() + TOP_BAR_GAP;
+        }
+        let title = Rect::new(left, 0.0, Self::sort_button().x - left - TOP_BAR_GAP, TOPBAR_HEIGHT);
+        let label = self.title(&ctx.library);
+        let (face, size) = if label == HOME_TITLE { (Face::SerifBold, TITLE_FONT_PX) } else { (Face::SansBold, TITLE_FONT_PX * 0.8) };
+        ctx.text.draw_label(canvas, face, size, title, &label, Gray::BLACK, Align::Left);
+        text_button(canvas, &mut ctx.text, Self::sort_button(), ctx.library.sort.label(), false);
+        icon_button(canvas, Self::quick_note_button(), Icon::QuickNote, false);
+        icon_button(canvas, Self::create_button(), Icon::Plus, matches!(self.menu, Some(Menu::Create)));
+    }
+
+    fn draw_folder_chip(canvas: &mut Canvas, ctx: &mut UiContext, rect: Rect, card: &Card) {
+        let (icon_kind, name) = match card {
+            Card::Folder(id) => match ctx.library.folder(id) {
+                Some(folder) => (Icon::Folder, folder.name.clone()),
+                None => return,
+            },
+            Card::Collection(section) => (section_icon(*section), section_name(*section).to_owned()),
+            Card::Document(_) => return,
+        };
+        canvas.fill_rounded_rect(rect, CORNER_RADIUS, Gray::FAINT);
+        let icon = Rect::new(rect.x + FOLDER_CHIP_GAP, rect.center().y - FOLDER_CHIP_ICON / 2.0, FOLDER_CHIP_ICON, FOLDER_CHIP_ICON);
+        draw_icon(canvas, icon_kind, icon, Gray::DARK);
+        let label = Rect::new(icon.right() + FOLDER_CHIP_GAP / 2.0, rect.y, rect.right() - icon.right() - FOLDER_CHIP_GAP, rect.h);
+        ctx.text.draw_label(canvas, Face::SansBold, SMALL_FONT_PX, label, &name, Gray::BLACK, Align::Left);
+    }
+
+    fn draw_grid(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
+        let Layout { chips, grid_top, cards } = self.layout(&ctx.library);
+        for (rect, card) in &chips {
+            Self::draw_folder_chip(canvas, ctx, *rect, card);
+        }
+        if cards.is_empty() && chips.is_empty() {
+            let message = match self.section {
+                Section::Ebooks => "Drop .epub files into the books folder to read them here",
+                Section::Favorites => "Long-press a document to add it to favorites",
+                _ => "Nothing here yet. Tap + to create a notebook, quick note or AI note",
+            };
+            let area = Self::content_area();
+            ctx.text.draw_label(canvas, Face::SansRegular, UI_FONT_PX, area.inflate(-GRID_GAP), message, Gray::MID, Align::Center);
+            return;
+        }
+        let first = self.page * CARDS_PER_PAGE;
+        for (slot, card) in cards.iter().skip(first).take(CARDS_PER_PAGE).enumerate() {
+            self.draw_card(canvas, ctx, Self::card_rect(grid_top, slot), card);
+        }
+        let pages = cards.len().div_ceil(CARDS_PER_PAGE);
+        if pages > 1 {
+            icon_button(canvas, Self::pager_button(false), Icon::ChevronLeft, false);
+            icon_button(canvas, Self::pager_button(true), Icon::ChevronRight, false);
+            let between = Rect::new(Self::pager_button(false).right(), Self::pager_button(false).y, Self::pager_button(true).x - Self::pager_button(false).right(), TOOL_BUTTON_SIZE);
+            ctx.text.draw_label(canvas, Face::SansRegular, UI_FONT_PX, between, &format!("{} / {pages}", self.page + 1), Gray::BLACK, Align::Center);
+        }
+    }
+
+    fn draw_card(&mut self, canvas: &mut Canvas, ctx: &mut UiContext, rect: Rect, card: &Card) {
+        let preview = Rect::new(rect.x, rect.y, rect.w, rect.h - CARD_TITLE_HEIGHT);
+        let title_rect = Rect::new(rect.x, preview.bottom() + 8.0, rect.w, CARD_TITLE_HEIGHT / 2.0);
+        let subtitle_rect = Rect::new(rect.x, title_rect.bottom(), rect.w, CARD_TITLE_HEIGHT / 2.0 - 8.0);
+        match card {
+            Card::Folder(id) => {
+                let Some(folder) = ctx.library.folder(id).cloned() else { return };
+                canvas.fill_rounded_rect(preview, CORNER_RADIUS, Gray::FAINT);
+                let icon_size = preview.w * 0.4;
+                draw_icon(canvas, Icon::Folder, Rect::new(preview.center().x - icon_size / 2.0, preview.center().y - icon_size / 2.0, icon_size, icon_size), Gray::DARK);
+                let count = ctx.library.documents_in(Some(id)).len() + ctx.library.subfolders(Some(id)).len();
+                ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title_rect, &folder.name, Gray::BLACK, Align::Left);
+                ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, subtitle_rect, &format!("{count} items"), Gray::MID, Align::Left);
+            }
+            // Collections are always chips; they never reach the grid.
+            Card::Collection(_) => {}
+            Card::Document(id) => {
+                let Some(doc) = ctx.library.document(id).cloned() else { return };
+                self.draw_document_preview(canvas, ctx, preview, &doc);
+                canvas.stroke_rect(preview, Gray::LIGHT, RULE_WIDTH);
+                let star = if doc.favorite { "★ " } else { "" };
+                ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title_rect, &format!("{star}{}", doc.name), Gray::BLACK, Align::Left);
+                ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, subtitle_rect, &describe(&doc), Gray::MID, Align::Left);
+            }
+        }
+    }
+
+    fn draw_document_preview(&mut self, canvas: &mut Canvas, ctx: &mut UiContext, preview: Rect, doc: &DocumentMeta) {
+        if let DocumentKind::Ebook { file } = &doc.kind {
+            let (left, top) = (preview.x.round() as usize, preview.y.round() as usize);
+            if let Some(cover) = self.covers.get(&doc.id, file, preview.w as usize, preview.h as usize) {
+                canvas.draw_gray(left, top, cover.width, cover.height, &cover.pixels);
+                draw_progress_bar(canvas, preview, doc);
+                return;
+            }
+            canvas.fill_rect(preview, Gray::WHITE);
+            let inner = preview.inflate(-preview.w * 0.12);
+            canvas.stroke_rect(inner, Gray::BLACK, RULE_WIDTH * 2.0);
+            let title_area = Rect::new(inner.x + 16.0, inner.y + inner.h * 0.2, inner.w - 32.0, inner.h * 0.6);
+            ctx.text.draw_paragraph(canvas, Face::SerifBold, UI_FONT_PX, title_area, &doc.name, Gray::BLACK);
+            draw_progress_bar(canvas, preview, doc);
+            return;
+        }
+        let stale = self.thumbnails.get(&doc.id).is_none_or(|(modified, _)| *modified != doc.modified);
+        if stale {
+            let small = if doc.kind == DocumentKind::Board {
+                board_thumbnail(&ctx.store.load_board(&doc.id), preview.w as u32, preview.h as u32)
+            } else {
+                let content = ctx.store.load_notebook(&doc.id).unwrap_or_default();
+                let first_page = content.pages.into_iter().next().unwrap_or_default();
+                thumbnail(&mut ctx.text, &first_page, preview.w as u32, preview.h as u32)
+            };
+            self.thumbnails.insert(doc.id.clone(), (doc.modified, small));
+        }
+        if let Some((_, small)) = self.thumbnails.get(&doc.id) {
+            canvas.draw_pixmap_scaled(small.pixmap(), preview);
+        }
+        if doc.kind == DocumentKind::AiNote {
+            let badge = Rect::new(preview.right() - 64.0, preview.y + 12.0, 52.0, 52.0);
+            icon_button(canvas, badge, Icon::Sparkle, true);
+        }
+    }
+}
+
+fn draw_sidebar_entry(canvas: &mut Canvas, text: &mut TextRenderer, rect: Rect, icon: Icon, name: &str, selected: bool) {
+    const ICON_SIZE: f32 = 44.0;
+    let (background, foreground) = if selected { (Gray::BLACK, Gray::WHITE) } else { (Gray::WHITE, Gray::BLACK) };
+    canvas.fill_rounded_rect(rect, CORNER_RADIUS, background);
+    let icon_rect = Rect::new(rect.x + 18.0, rect.center().y - ICON_SIZE / 2.0, ICON_SIZE, ICON_SIZE);
+    draw_icon(canvas, icon, icon_rect, foreground);
+    let label = Rect::new(icon_rect.right() + 18.0, rect.y, rect.right() - icon_rect.right() - 24.0, rect.h);
+    text.draw_label(canvas, Face::SansRegular, UI_FONT_PX, label, name, foreground, Align::Left);
+}
+
+/// A thin bar along the bottom of a book's cover, filled as far as it has been read.
+fn draw_progress_bar(canvas: &mut Canvas, preview: Rect, doc: &DocumentMeta) {
+    let Some(progress) = doc.reading_progress.filter(|p| p.pages > 0) else { return };
+    let track = Rect::new(preview.x, preview.bottom() - PROGRESS_BAR_HEIGHT, preview.w, PROGRESS_BAR_HEIGHT);
+    canvas.fill_rect(track, Gray::LIGHT);
+    let read = (progress.page as f32 / progress.pages as f32).clamp(0.0, 1.0);
+    canvas.fill_rect(Rect::new(track.x, track.y, track.w * read, track.h), Gray::BLACK);
+}
+
+/// The board's first screen, small.
+fn board_thumbnail(board: &crate::board::Board, width: u32, height: u32) -> Canvas {
+    let mut small = Canvas::new(width.max(1), height.max(1));
+    let view = View { top: 0.0, scale: width as f32 / crate::board::BOARD_WIDTH };
+    Painter::new(PAPER).paint_board(small.pixmap_mut(), board, view);
+    small
+}
+
+fn is_ebook(doc: &DocumentMeta) -> bool {
+    matches!(doc.kind, DocumentKind::Ebook { .. })
+}
+
+fn section_entry(section: Section) -> Option<&'static (Section, &'static str, Icon)> {
+    SECTIONS.iter().find(|(s, _, _)| *s == section)
+}
+
+fn section_name(section: Section) -> &'static str {
+    section_entry(section).map(|(_, name, _)| *name).unwrap_or_default()
+}
+
+fn section_icon(section: Section) -> Icon {
+    section_entry(section).map(|(_, _, icon)| *icon).unwrap_or(Icon::Folder)
+}
+
+fn describe(doc: &DocumentMeta) -> String {
+    const SECONDS_PER_MINUTE: u64 = 60;
+    const SECONDS_PER_HOUR: u64 = 3600;
+    const SECONDS_PER_DAY: u64 = 86_400;
+    let age = crate::library::model::now_seconds().saturating_sub(doc.modified);
+    let when = match age {
+        a if a < SECONDS_PER_MINUTE => "just now".to_owned(),
+        a if a < SECONDS_PER_HOUR => format!("{} min ago", a / SECONDS_PER_MINUTE),
+        a if a < SECONDS_PER_DAY => format!("{} h ago", a / SECONDS_PER_HOUR),
+        a => format!("{} days ago", a / SECONDS_PER_DAY),
+    };
+    match doc.reading_progress {
+        Some(progress) => format!("Page {} of {} · {when}", progress.page, progress.pages),
+        None => format!("{} · {when}", doc.kind.label()),
+    }
+}

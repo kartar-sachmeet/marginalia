@@ -1,0 +1,54 @@
+"""remouse with a pen-only virtual device.
+
+remouse's --evdev device also declares the multitouch axes of the reMarkable's
+touchscreen, which it never forwards. With those present, libinput ignores
+hover motion, so the computer's cursor only moved while the pen touched the
+screen. This builds the same device without them, then runs remouse as usual.
+
+Run it with the Python that remouse is installed in (marginalia-tablet does);
+it takes remouse's arguments.
+"""
+
+import libevdev
+from remarkable_mouse import evdev as remouse_evdev
+from remarkable_mouse.remarkable_mouse import main
+
+WACOM_VENDOR = 0x056A
+USB_BUS = 0x03
+DEVICE_VERSION = 54
+
+
+def create_pen_device(rm):
+    device = libevdev.Device()
+    device.name = "reMarkable pen"
+    # Wacom's IDs, as remouse uses, so tablet-aware apps treat it like one.
+    device.id = {"bustype": USB_BUS, "vendor": WACOM_VENDOR, "product": 0, "version": DEVICE_VERSION}
+
+    for button in (
+        libevdev.EV_KEY.BTN_TOOL_PEN,
+        libevdev.EV_KEY.BTN_TOOL_RUBBER,
+        libevdev.EV_KEY.BTN_TOUCH,
+        libevdev.EV_KEY.BTN_STYLUS,
+        libevdev.EV_KEY.BTN_STYLUS2,
+    ):
+        device.enable(button)
+
+    pen_axes = (
+        (libevdev.EV_ABS.ABS_X, rm.pen_x),
+        (libevdev.EV_ABS.ABS_Y, rm.pen_y),
+        (libevdev.EV_ABS.ABS_PRESSURE, rm.pen_pressure),
+        (libevdev.EV_ABS.ABS_DISTANCE, rm.pen_distance),
+        (libevdev.EV_ABS.ABS_TILT_X, rm.pen_tilt_x),
+        (libevdev.EV_ABS.ABS_TILT_Y, rm.pen_tilt_y),
+    )
+    for code, (minimum, maximum, resolution) in pen_axes:
+        device.enable(code, libevdev.InputAbsInfo(minimum=minimum, maximum=maximum, resolution=resolution))
+
+    return device.create_uinput_device()
+
+
+# read_tablet looks this up when it starts, so replacing it here is enough.
+remouse_evdev.create_local_device = create_pen_device
+
+if __name__ == "__main__":
+    main()
