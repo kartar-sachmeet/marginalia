@@ -1,19 +1,23 @@
-//! Book covers for the library grid.
+//! Book covers for the library grid: an EPUB's cover image, or a PDF's first page.
 //!
 //! Decoding a full-size cover takes a noticeable moment on the tablet, so it
 //! happens on a background thread: a card shows its plain placeholder until
 //! the cover is ready. Each cover is then saved, already cropped and shrunk to
 //! card size, as a small grayscale PNG, so later launches load it instantly.
 
-use super::ItemId;
+use super::{DocumentKind, ItemId};
 use crate::gfx::image::{self, GrayImage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+/// A PDF's first page is drawn this many times larger than the card, so
+/// shrinking it to the card smooths its text.
+const PDF_COVER_OVERSAMPLE: usize = 2;
+
 struct Request {
     id: ItemId,
-    epub: PathBuf,
+    book: DocumentKind,
     cached: PathBuf,
     width: usize,
     height: usize,
@@ -48,12 +52,12 @@ impl Covers {
         Self { cache_dir, requests, results, slots: HashMap::new() }
     }
 
-    /// The cover of book `id`, sized `width`×`height`, or `None` while it loads
-    /// (or if the book has none).
-    pub fn get(&mut self, id: &ItemId, epub: &Path, width: usize, height: usize) -> Option<&GrayImage> {
+    /// The cover of book `id` (an EPUB or PDF document kind), sized
+    /// `width`×`height`, or `None` while it loads (or if the book has none).
+    pub fn get(&mut self, id: &ItemId, book: &DocumentKind, width: usize, height: usize) -> Option<&GrayImage> {
         if !self.slots.contains_key(id) {
             let cached = self.cache_dir.join(format!("{id}-{width}x{height}.png"));
-            let request = Request { id: id.clone(), epub: epub.to_owned(), cached, width, height };
+            let request = Request { id: id.clone(), book: book.clone(), cached, width, height };
             let slot = if self.requests.send(request).is_ok() { Slot::Loading } else { Slot::Missing };
             self.slots.insert(id.clone(), slot);
         }
@@ -78,14 +82,28 @@ fn load(request: &Request) -> Option<GrayImage> {
     if let Some(image) = std::fs::read(&request.cached).ok().and_then(|bytes| image::decode(&bytes)) {
         return Some(image);
     }
-    let mut book = epub::doc::EpubDoc::new(&request.epub).ok()?;
-    let (bytes, _mime) = book.get_cover().or_else(|| fallback_cover(&mut book))?;
-    let full = image::decode(&bytes)?;
+    let full = match &request.book {
+        DocumentKind::Ebook { file } => epub_cover(file)?,
+        DocumentKind::Pdf { file } => pdf_first_page(file, request.width * PDF_COVER_OVERSAMPLE, request.height * PDF_COVER_OVERSAMPLE)?,
+        _ => return None,
+    };
     let card = full.cropped_to_fill(request.width, request.height);
     if let Err(error) = card.save_png(&request.cached) {
         eprintln!("marginalia: could not cache cover {}: {error}", request.cached.display());
     }
     Some(card)
+}
+
+fn epub_cover(file: &Path) -> Option<GrayImage> {
+    let mut book = epub::doc::EpubDoc::new(file).ok()?;
+    let (bytes, _mime) = book.get_cover().or_else(|| fallback_cover(&mut book))?;
+    image::decode(&bytes)
+}
+
+fn pdf_first_page(file: &Path, width: usize, height: usize) -> Option<GrayImage> {
+    let pdf = crate::pdf::PdfFile::open(file).ok()?;
+    let cache = crate::pdf::RenderCache::new();
+    pdf.render_to_fit(&cache, 0, width, height)
 }
 
 /// Many books declare their cover in ways the epub crate doesn't follow; take

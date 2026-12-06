@@ -1,9 +1,13 @@
-//! The writing screen for notebooks, quick notes and AI notes.
+//! The writing screen for notebooks, quick notes, AI notes and PDFs.
+//!
+//! A PDF is a notebook whose pages sit on top of the PDF's pages: the same
+//! pens, erasers, lasso and AI, with a fixed page count and no templates. Its
+//! pages render in the background; a page not ready yet says so until it is.
 
 use super::ai_drawing::{add_coordinate_grid, to_content, Drawn};
 use super::ai_panel::{AiPanel, PanelEvent, PanelMode, PanelOutcome, AI_IMAGE_MAX_EDGE};
 use super::page_corner::{CornerResult, PageCorner, Side};
-use super::page_render::draw_page;
+use super::page_render::draw_page_over;
 use super::theme::*;
 use super::widgets::{draw_menu, icon_button, menu_rows, popover, vline};
 use super::{Action, UiContext};
@@ -18,7 +22,8 @@ use crate::ink::history::History;
 use crate::ink::lasso::{select, Selection};
 use crate::ink::{InkTool, Stroke, StrokePoint};
 use crate::input::{classify_swipe, InputEvent, Key, PenEnd, Phase, SwipeDirection};
-use crate::library::{DocumentKind, ItemId, NotebookContent, Page, Template};
+use crate::library::{DocumentKind, ItemId, NotebookContent, Page, ReadingProgress, Template};
+use crate::pdf::pages::{PageImages, Rendered};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +83,18 @@ const TOOLBAR_BUTTONS: [ToolbarButton; 9] = [
     ToolbarButton::Ai,
 ];
 
+/// PDFs bring their own page, so there is no template to pick.
+const PDF_TOOLBAR_BUTTONS: [ToolbarButton; 8] = [
+    ToolbarButton::Collapse,
+    ToolbarButton::Home,
+    ToolbarButton::Pen,
+    ToolbarButton::Eraser,
+    ToolbarButton::Lasso,
+    ToolbarButton::Undo,
+    ToolbarButton::Redo,
+    ToolbarButton::Ai,
+];
+
 const TOOLBAR_MARGIN: f32 = 12.0;
 const TOOLBAR_GAP: f32 = 14.0;
 /// Points closer than this to the previous one add nothing but cost.
@@ -110,17 +127,42 @@ pub struct NotebookView {
     unsaved_since: Option<Instant>,
     /// Set by the AI panel's send button; handled where the text renderer is available.
     send_requested: bool,
+    /// The PDF under the pages, for PDF documents.
+    pdf: Option<PageImages>,
+    /// The current PDF page finished rendering mid-stroke; show it once the pen lifts.
+    page_arrived: bool,
 }
 
 impl NotebookView {
     pub fn open(id: ItemId, ctx: &mut UiContext) -> Option<Self> {
         let meta = ctx.library.document(&id)?.clone();
-        let content = ctx.store.load_notebook(&id).unwrap_or_else(|| NotebookContent::with_one_page(Template::Blank));
+        let pdf = match &meta.kind {
+            DocumentKind::Pdf { file } => match PageImages::open(file, SCREEN_WIDTH as usize, SCREEN_HEIGHT as usize) {
+                Ok(pages) => Some(pages),
+                Err(error) => {
+                    eprintln!("marginalia: could not open PDF {}: {error}", file.display());
+                    return None;
+                }
+            },
+            _ => None,
+        };
+        let mut content = ctx.store.load_notebook(&id).unwrap_or_else(|| NotebookContent::with_one_page(Template::Blank));
+        if let Some(pdf) = &pdf {
+            // One ink page per PDF page. Never truncate: if the file was
+            // replaced by a shorter one, the ink on later pages is kept.
+            let pages = pdf.page_count().max(content.pages.len()).max(1);
+            content.pages.resize_with(pages, Page::default);
+        }
         let mode = if meta.kind == DocumentKind::AiNote { PanelMode::Instruct } else { PanelMode::Ask };
         let mut ai = AiPanel::new(mode, ctx.store.load_notes(&id));
         // AI notes exist to talk to the AI, so the panel starts open there.
         ai.visible = meta.kind == DocumentKind::AiNote;
-        let page_index = meta.last_page.min(content.pages.len().saturating_sub(1));
+        let page_count = pdf.as_ref().map_or(content.pages.len(), |pdf| pdf.page_count().max(1));
+        let page_index = meta.last_page.min(page_count - 1);
+        let mut pdf = pdf;
+        if let Some(pdf) = &mut pdf {
+            pdf.show(page_index);
+        }
         Some(Self {
             id,
             kind: meta.kind,
@@ -140,6 +182,8 @@ impl NotebookView {
             ai_focus: None,
             unsaved_since: None,
             send_requested: false,
+            pdf,
+            page_arrived: false,
         })
     }
 
@@ -162,8 +206,12 @@ impl NotebookView {
             eprintln!("marginalia: could not save notebook: {error}");
         }
         let _ = ctx.store.save_notes(&self.id, self.ai.notes());
+        let progress = self.pdf.as_ref().map(|pdf| ReadingProgress { page: self.page_index + 1, pages: pdf.page_count() });
         if let Some(meta) = ctx.library.document_mut(&self.id) {
             meta.last_page = self.page_index;
+            if progress.is_some() {
+                meta.reading_progress = progress;
+            }
         }
         if self.unsaved_since.take().is_some() {
             ctx.library.touch(&self.id);
@@ -173,13 +221,32 @@ impl NotebookView {
 
     // ----- layout -------------------------------------------------------------
 
+    fn toolbar_buttons(&self) -> &'static [ToolbarButton] {
+        if self.pdf.is_some() {
+            &PDF_TOOLBAR_BUTTONS
+        } else {
+            &TOOLBAR_BUTTONS
+        }
+    }
+
+    /// Where `button` sits in the toolbar column.
+    fn toolbar_slot(&self, button: ToolbarButton) -> usize {
+        self.toolbar_buttons().iter().position(|b| *b == button).unwrap_or_default()
+    }
+
+    /// Pages you can turn to: a PDF's own count, or a notebook's pages so far.
+    fn page_count(&self) -> usize {
+        self.pdf.as_ref().map_or(self.content.pages.len(), PageImages::page_count)
+    }
+
     fn toolbar_button_rect(index: usize) -> Rect {
         Rect::new(TOOLBAR_MARGIN, TOOLBAR_MARGIN + index as f32 * (TOOL_BUTTON_SIZE + TOOLBAR_GAP), TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE)
     }
 
     fn toolbar_hit(&self, pos: Point) -> Option<ToolbarButton> {
-        let visible = if self.toolbar_open { TOOLBAR_BUTTONS.len() } else { 1 };
-        (0..visible).find(|&i| Self::toolbar_button_rect(i).contains(pos)).map(|i| TOOLBAR_BUTTONS[i])
+        let buttons = self.toolbar_buttons();
+        let visible = if self.toolbar_open { buttons.len() } else { 1 };
+        (0..visible).find(|&i| Self::toolbar_button_rect(i).contains(pos)).map(|i| buttons[i])
     }
 
     fn page_indicator() -> Rect {
@@ -199,15 +266,15 @@ impl NotebookView {
     fn popover_rows(&self, popover: Popover) -> (Vec<Rect>, Vec<String>) {
         let (button_index, labels): (usize, Vec<String>) = match popover {
             Popover::Pens => (
-                2,
+                self.toolbar_slot(ToolbarButton::Pen),
                 InkTool::ALL
                     .iter()
                     .map(|t| t.label().to_owned())
                     .chain(WIDTH_CHOICES.iter().map(|(label, _)| format!("Width: {label}")))
                     .collect(),
             ),
-            Popover::Eraser => (3, vec!["Precise eraser".into(), "Erase whole strokes".into(), "Clear page".into()]),
-            Popover::Template => (7, Template::ALL.iter().map(|t| format!("Template: {}", t.label())).collect()),
+            Popover::Eraser => (self.toolbar_slot(ToolbarButton::Eraser), vec!["Precise eraser".into(), "Erase whole strokes".into(), "Clear page".into()]),
+            Popover::Template => (self.toolbar_slot(ToolbarButton::Template), Template::ALL.iter().map(|t| format!("Template: {}", t.label())).collect()),
         };
         let anchor = Self::toolbar_button_rect(button_index);
         let height = labels.len() as f32 * MENU_ROW_HEIGHT;
@@ -486,18 +553,42 @@ impl NotebookView {
         Action::Redraw
     }
 
-    /// Moves to `index`, creating a fresh page when going past the last one.
+    /// Moves to `index`. A notebook gets a fresh page when going past its
+    /// last one; a PDF stops at its last page.
     pub fn go_to_page(&mut self, index: usize, ctx: &mut UiContext) -> Action {
-        if index >= self.content.pages.len() {
+        if self.pdf.is_none() && index >= self.content.pages.len() {
             let template = self.page().template;
             self.content.pages.push(Page { template, ..Page::default() });
             self.unsaved_since = Some(Instant::now());
         }
-        self.page_index = index.min(self.content.pages.len() - 1);
+        let index = index.min(self.page_count() - 1);
+        if index == self.page_index {
+            return Action::None;
+        }
+        self.page_index = index;
         self.history.clear();
         self.selection = Selection::default();
         self.save(ctx);
-        Action::Redraw
+        match &mut self.pdf {
+            Some(pdf) => {
+                pdf.show(index);
+                // A page still rendering shows a note now and the page when it lands (see `tick`).
+                if pdf.current().is_some() {
+                    Action::TurnedPage
+                } else {
+                    Action::Redraw
+                }
+            }
+            None => Action::Redraw,
+        }
+    }
+
+    /// The rendered PDF page under the current page, if any.
+    fn backdrop(&self) -> Option<&crate::gfx::image::GrayImage> {
+        match self.pdf.as_ref()?.current()? {
+            Rendered::Ready(image) => Some(image),
+            Rendered::Failed => None,
+        }
     }
 
     // ----- AI -----------------------------------------------------------------
@@ -517,7 +608,7 @@ impl NotebookView {
 
     fn render_page_offscreen(&self, text: &mut TextRenderer) -> Canvas {
         let mut canvas = Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT);
-        draw_page(&mut canvas, text, self.page());
+        draw_page_over(&mut canvas, text, self.page(), self.backdrop());
         canvas
     }
 
@@ -549,6 +640,11 @@ impl NotebookView {
 
     pub fn tick(&mut self, ctx: &mut UiContext) -> Action {
         let mut action = Action::None;
+        self.page_arrived |= self.pdf.as_mut().is_some_and(PageImages::poll);
+        if self.page_arrived && matches!(self.gesture, Gesture::Idle) {
+            self.page_arrived = false;
+            action = Action::TurnedPage;
+        }
         if self.ai.auto_send_due() {
             self.send_to_ai(&mut ctx.text);
             action = Action::Redraw;
@@ -570,7 +666,8 @@ impl NotebookView {
     // ----- drawing ------------------------------------------------------------
 
     pub fn draw(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
-        draw_page(canvas, &mut ctx.text, self.page());
+        draw_page_over(canvas, &mut ctx.text, self.page(), self.backdrop());
+        self.draw_pdf_status(canvas, &mut ctx.text);
         self.draw_selection(canvas);
         self.draw_toolbar(canvas);
         self.draw_page_indicator(canvas, &mut ctx.text);
@@ -580,6 +677,17 @@ impl NotebookView {
             let (rows, labels) = self.popover_rows(popover);
             draw_menu(canvas, &mut ctx.text, &rows, &labels, self.popover_selection(popover));
         }
+    }
+
+    /// Says so while a PDF page renders, or if it can't be drawn.
+    fn draw_pdf_status(&self, canvas: &mut Canvas, text: &mut TextRenderer) {
+        let Some(pdf) = &self.pdf else { return };
+        let message = match pdf.current() {
+            None => "Loading page…",
+            Some(Rendered::Failed) => "This page could not be shown",
+            Some(Rendered::Ready(_)) => return,
+        };
+        text.draw_label(canvas, Face::SansRegular, UI_FONT_PX, canvas.bounds(), message, Gray::MID, Align::Center);
     }
 
     fn popover_selection(&self, popover: Popover) -> Option<usize> {
@@ -596,11 +704,12 @@ impl NotebookView {
             canvas.stroke_rounded_rect(Self::toolbar_button_rect(0), CORNER_RADIUS, Gray::LIGHT, RULE_WIDTH);
             return;
         }
-        let last = Self::toolbar_button_rect(TOOLBAR_BUTTONS.len() - 1);
+        let buttons = self.toolbar_buttons();
+        let last = Self::toolbar_button_rect(buttons.len() - 1);
         let column = Rect::new(0.0, 0.0, TOOLBAR_WIDTH, last.bottom() + TOOLBAR_MARGIN);
         canvas.fill_rect(column, Gray::WHITE);
         vline(canvas, column.right(), 0.0, column.h, Gray::LIGHT);
-        for (index, button) in TOOLBAR_BUTTONS.iter().enumerate() {
+        for (index, button) in buttons.iter().enumerate() {
             let rect = Self::toolbar_button_rect(index);
             let (icon, active) = match button {
                 ToolbarButton::Collapse => (Icon::Menu, false),
@@ -621,9 +730,10 @@ impl NotebookView {
         let rect = Self::page_indicator();
         popover(canvas, rect);
         icon_button(canvas, Self::page_prev_button().inflate(-6.0), Icon::ChevronLeft, false);
-        let next_icon = if self.page_index + 1 == self.content.pages.len() { Icon::Plus } else { Icon::ChevronRight };
+        let adds_a_page = self.pdf.is_none() && self.page_index + 1 == self.content.pages.len();
+        let next_icon = if adds_a_page { Icon::Plus } else { Icon::ChevronRight };
         icon_button(canvas, Self::page_next_button().inflate(-6.0), next_icon, false);
-        let label = format!("{} / {}", self.page_index + 1, self.content.pages.len());
+        let label = format!("{} / {}", self.page_index + 1, self.page_count());
         text.draw_label(canvas, Face::SansRegular, UI_FONT_PX, rect, &label, Gray::BLACK, Align::Center);
     }
 

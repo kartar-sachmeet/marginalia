@@ -2,7 +2,7 @@
 //!   library.json              folders + document metadata
 //!   documents/<id>.json       notebook pages (strokes, AI text)
 //!   documents/<id>.notes.json AI notes taken while using that document
-//!   books/                    drop .epub files here to import them
+//!   books/                    drop .epub and .pdf files here to import them
 //!   books/articles/           clipped web articles (shown in "Web articles")
 
 use super::model::{BookAnnotations, DocumentKind, HelperSheet, Library, NotebookContent};
@@ -21,7 +21,6 @@ const HELPER_SHEET_SUFFIX: &str = "helper.json";
 const BOARD_SUFFIX: &str = "board.json";
 const DOCUMENTS_DIR: &str = "documents";
 const BOOKS_DIR: &str = "books";
-const EPUB_EXTENSION: &str = "epub";
 /// Inside the books folder; where clipped web articles land.
 const ARTICLES_DIR: &str = "articles";
 const ARTICLES_FOLDER_NAME: &str = "Web articles";
@@ -95,18 +94,19 @@ impl Store {
         self.root.join(DOCUMENTS_DIR).join(format!("{id}.{suffix}"))
     }
 
-    /// Adds every .epub in the books folder that the library doesn't know yet,
+    /// Adds every .epub and .pdf in the books folder that the library doesn't know yet,
     /// and clipped web articles (`books/articles`) to the "Web articles" folder.
     /// Returns how many were added.
     pub fn import_new_books(&self, library: &mut Library) -> usize {
         let books = self.root.join(BOOKS_DIR);
-        let loose = add_unknown_epubs(&books, library, None);
-        let articles = new_epubs(&books.join(ARTICLES_DIR), library);
+        let loose = new_books(&books, library);
+        let loose = add_books(loose, library, None);
+        let articles = new_books(&books.join(ARTICLES_DIR), library);
         if articles.is_empty() {
             return loose;
         }
         let folder = articles_folder(library);
-        loose + add_epubs(articles, library, Some(folder))
+        loose + add_books(articles, library, Some(folder))
     }
 
     /// Where `--clip` saves web articles.
@@ -114,7 +114,7 @@ impl Store {
         self.root.join(BOOKS_DIR).join(ARTICLES_DIR)
     }
 
-    /// Copies an epub into the books folder (used by `--import`).
+    /// Copies an EPUB or PDF into the books folder (used by `--import`).
     pub fn copy_into_books(&self, source: &Path) -> anyhow::Result<PathBuf> {
         let file_name = source.file_name().context("import path has no file name")?;
         let destination = self.root.join(BOOKS_DIR).join(file_name);
@@ -123,29 +123,34 @@ impl Store {
     }
 }
 
-fn add_unknown_epubs(dir: &Path, library: &mut Library, folder: Option<ItemId>) -> usize {
-    let epubs = new_epubs(dir, library);
-    add_epubs(epubs, library, folder)
-}
-
-/// EPUB files in `dir` (not its subfolders) that the library doesn't list yet.
-fn new_epubs(dir: &Path, library: &Library) -> Vec<PathBuf> {
+/// Books (EPUB or PDF) in `dir`, not its subfolders, that the library doesn't list yet.
+fn new_books(dir: &Path, library: &Library) -> Vec<DocumentKind> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     entries
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some(EPUB_EXTENSION))
-        .filter(|path| !library.documents.iter().any(|d| matches!(&d.kind, DocumentKind::Ebook { file } if file == path)))
+        .filter_map(|entry| DocumentKind::for_book_file(&entry.path()))
+        .filter(|kind| !library.documents.iter().any(|d| d.kind.book_file() == kind.book_file()))
         .collect()
 }
 
-fn add_epubs(paths: Vec<PathBuf>, library: &mut Library, folder: Option<ItemId>) -> usize {
-    let count = paths.len();
-    for path in paths {
-        let name = crate::reader::book::title_of(&path).unwrap_or_else(|| file_stem(&path));
-        library.create_document(&name, DocumentKind::Ebook { file: path }, folder.clone());
+fn add_books(books: Vec<DocumentKind>, library: &mut Library, folder: Option<ItemId>) -> usize {
+    let count = books.len();
+    for kind in books {
+        let name = book_title(&kind);
+        library.create_document(&name, kind, folder.clone());
     }
     count
+}
+
+/// The title stored in the book, else its file name.
+pub fn book_title(kind: &DocumentKind) -> String {
+    let title = match kind {
+        DocumentKind::Ebook { file } => crate::reader::book::title_of(file),
+        DocumentKind::Pdf { file } => crate::pdf::title_of(file),
+        _ => None,
+    };
+    let file = kind.book_file().unwrap_or(Path::new(""));
+    title.unwrap_or_else(|| file_stem(file))
 }
 
 /// The top-level "Web articles" folder, created the first time an article arrives.
@@ -179,4 +184,26 @@ fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> anyhow::Result<()>
     std::fs::write(&temporary, serde_json::to_vec(value)?)?;
     std::fs::rename(&temporary, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_pdfs_by_title_and_ignores_other_files() {
+        let root = std::env::temp_dir().join(format!("marginalia-store-test-{}", std::process::id()));
+        let store = Store::open(root.clone()).expect("open store");
+        let books = root.join(BOOKS_DIR);
+        std::fs::write(books.join("paper.pdf"), crate::pdf::sample::document("On Margins", 2)).unwrap();
+        std::fs::write(books.join("notes.txt"), b"not a book").unwrap();
+
+        let mut library = Library::default();
+        assert_eq!(store.import_new_books(&mut library), 1);
+        assert_eq!(store.import_new_books(&mut library), 0, "already known");
+        let paper = &library.documents[0];
+        assert_eq!(paper.name, "On Margins");
+        assert!(matches!(&paper.kind, DocumentKind::Pdf { file } if file.ends_with("paper.pdf")));
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

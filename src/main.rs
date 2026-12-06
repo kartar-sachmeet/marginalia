@@ -13,6 +13,7 @@ mod gfx;
 mod ink;
 mod input;
 mod library;
+mod pdf;
 mod platform;
 mod reader;
 mod screenshots;
@@ -28,7 +29,7 @@ usage:
   marginalia                          run in the desktop emulator
   marginalia --device                 run on the reMarkable (stock UI must be stopped;
                                       use tools/marginalia-device)
-  marginalia --import <book.epub>     copy an epub into the library
+  marginalia --import <book>          copy an .epub or .pdf into the library
   marginalia --clip <url> [<dir>]     save a web article (text, photos, charts) as an
                                       epub in the Web articles folder, or in <dir>
   marginalia --board [<tablet ip>]   share the board open on the tablet: write on both,
@@ -36,7 +37,8 @@ usage:
   marginalia --screenshot <scene> <out.png>
                                       render a scene headlessly (library, notebook,
                                       lasso, reader, reader-settings, contents, reader-notes,
-                                      ai-panel, ai-note, tablet, tablet-connected)";
+                                      ai-panel, ai-note, tablet, tablet-connected, pdf,
+                                      library-pdf, pdf:<file.pdf>[:<page>])";
 
 /// Upper bound on how long the loop sleeps when idle; keeps ticks responsive.
 const IDLE_SLEEP: Duration = Duration::from_millis(4);

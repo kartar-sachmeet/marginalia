@@ -25,8 +25,18 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(&articles)?;
         std::fs::copy(epub, articles.join(epub.file_name().unwrap_or_default()))?;
     }
+    // `pdf` writes on a sample PDF; `pdf:<file.pdf>[:<page>]` opens any PDF at a page.
+    let pdf = match scene.strip_prefix("pdf:") {
+        Some(spec) => Some(parse_article_scene(spec)?),
+        None if matches!(scene, "pdf" | "library-pdf") => Some((PathBuf::new(), SAMPLE_PDF_PAGE)),
+        None => None,
+    };
+    if let Some((file, _)) = &pdf {
+        add_pdf(&home.join("books"), file)?;
+    }
     let mut ctx = crate::build_context()?;
     seed_library(&mut ctx)?;
+    let pdf_id = ctx.library.documents.iter().find(|d| matches!(d.kind, DocumentKind::Pdf { .. })).map(|d| d.id.clone());
     if scene == "reader-helper" {
         seed_helper_sheets(&ctx)?;
     }
@@ -35,6 +45,31 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
     });
     let mut app = App::new(ctx);
     settle(&mut app);
+    if let (Some((_, page)), Some(id), false) = (&pdf, pdf_id, scene == "library-pdf") {
+        app.open_document(id);
+        settle_pdf(&mut app);
+        for _ in 1..*page {
+            app.handle(InputEvent::Key(Key::Right));
+            settle_pdf(&mut app);
+        }
+        if scene == "pdf" {
+            // A margin note beside the text, and a circle around the heading.
+            for (i, width) in [300.0, 220.0].iter().enumerate() {
+                stroke(&mut app, &scribble(980.0, 820.0 + i as f32 * 70.0, *width), PenEnd::Tip);
+            }
+            let circle: Vec<Point> = (0..=40)
+                .map(|i| {
+                    let t = i as f32 / 40.0 * std::f32::consts::TAU;
+                    Point::new(400.0 + 260.0 * t.cos(), 260.0 + 70.0 * t.sin())
+                })
+                .collect();
+            stroke(&mut app, &circle, PenEnd::Tip);
+        }
+        settle(&mut app);
+        app.canvas().save_png(out)?;
+        println!("{scene}: wrote {} (data in {})", out.display(), home.display());
+        return Ok(());
+    }
     match (article, article_id) {
         (Some((_, page)), Some(id)) => {
             app.open_document(id);
@@ -49,6 +84,20 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
     settle(&mut app);
     app.canvas().save_png(out)?;
     println!("{scene}: wrote {} (data in {})", out.display(), home.display());
+    Ok(())
+}
+
+/// The page the `pdf` scene writes on.
+const SAMPLE_PDF_PAGE: usize = 2;
+const SAMPLE_PDF_PAGES: usize = 5;
+
+/// Puts `file` (or, if empty, a sample paper) into the books folder.
+fn add_pdf(books: &Path, file: &Path) -> anyhow::Result<()> {
+    if file.as_os_str().is_empty() {
+        std::fs::write(books.join("sample-paper.pdf"), crate::pdf::sample::document("A Sample Paper", SAMPLE_PDF_PAGES))?;
+    } else {
+        std::fs::copy(file, books.join(file.file_name().unwrap_or_default()))?;
+    }
     Ok(())
 }
 
@@ -76,6 +125,7 @@ const COLLECTION_GRID_TOP: f32 = 120.0;
 fn play(scene: &str, app: &mut App) -> anyhow::Result<()> {
     match scene {
         "library" => {}
+        "library-pdf" => open_drawer_item(app, EBOOKS_ITEM),
         "library-drawer" => tap(app, 56.0, 60.0),
         "library-read" => {
             // Read a few pages, go home: the card shows the page and the sort button cycles.
@@ -337,6 +387,15 @@ fn stroke(app: &mut App, points: &[Point], end: PenEnd) {
 }
 
 /// Lets background work (pagination, prefetch) catch up, then draws.
+/// Real PDF pages can take a while to render; give them time to land.
+fn settle_pdf(app: &mut App) {
+    const PDF_SETTLE: Duration = Duration::from_millis(1500);
+    let started = Instant::now();
+    while started.elapsed() < PDF_SETTLE {
+        settle(app);
+    }
+}
+
 fn settle(app: &mut App) {
     let deadline = Instant::now() + SETTLE_TIMEOUT;
     for _ in 0..50 {

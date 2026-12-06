@@ -2,17 +2,19 @@
 //! keeps in `~/.local/share/remarkable/xochitl`).
 //!
 //! Each item there is `<uuid>.metadata` (JSON: name, type, parent, deleted) plus
-//! its content, e.g. `<uuid>.epub`. Marginalia lists those EPUBs in place, never
-//! copying or modifying them, and mirrors the stock folders that contain them
-//! under one "reMarkable" folder.
+//! its content, e.g. `<uuid>.epub` or `<uuid>.pdf`. Marginalia lists those books
+//! in place, never copying or modifying them, and mirrors the stock folders that
+//! contain them under one "reMarkable" folder.
 
-use super::model::{DocumentKind, ItemId, Library};
+use super::model::{DocumentKind, ItemId, Library, EPUB_EXTENSION, PDF_EXTENSION};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const METADATA_EXTENSION: &str = "metadata";
-const EPUB_EXTENSION: &str = "epub";
+/// Book files the stock app keeps, in order of preference: the EPUB reflows,
+/// so it wins when a book has both.
+const BOOK_EXTENSIONS: [&str; 2] = [EPUB_EXTENSION, PDF_EXTENSION];
 const COLLECTION_TYPE: &str = "CollectionType";
 const TRASH_PARENT: &str = "trash";
 const ROOT_PARENT: &str = "";
@@ -38,7 +40,7 @@ struct Item {
     name: String,
     parent: String,
     is_folder: bool,
-    epub: Option<PathBuf>,
+    book: Option<DocumentKind>,
 }
 
 fn read_items(dir: &Path) -> HashMap<String, Item> {
@@ -53,13 +55,12 @@ fn read_items(dir: &Path) -> HashMap<String, Item> {
             if metadata.deleted {
                 return None;
             }
-            let epub = path.with_extension(EPUB_EXTENSION);
-            let item = Item {
-                name: metadata.visible_name,
-                parent: metadata.parent,
-                is_folder: metadata.kind == COLLECTION_TYPE,
-                epub: epub.is_file().then_some(epub),
-            };
+            let book = BOOK_EXTENSIONS
+                .iter()
+                .map(|extension| path.with_extension(extension))
+                .find(|file| file.is_file())
+                .and_then(|file| DocumentKind::for_book_file(&file));
+            let item = Item { name: metadata.visible_name, parent: metadata.parent, is_folder: metadata.kind == COLLECTION_TYPE, book };
             Some((uuid, item))
         })
         .collect()
@@ -80,11 +81,11 @@ fn is_trashed(items: &HashMap<String, Item>, uuid: &str) -> bool {
     true
 }
 
-/// Brings the library's view of the stock EPUBs up to date. Returns how many
+/// Brings the library's view of the stock books up to date. Returns how many
 /// books were added.
 pub fn sync(library: &mut Library, stock_dir: &Path) -> usize {
     let items = read_items(stock_dir);
-    let books: Vec<&Item> = items.iter().filter(|(uuid, item)| item.epub.is_some() && !is_trashed(&items, uuid)).map(|(_, item)| item).collect();
+    let books: Vec<&Item> = items.iter().filter(|(uuid, item)| item.book.is_some() && !is_trashed(&items, uuid)).map(|(_, item)| item).collect();
     forget_vanished_books(library, stock_dir);
     if books.is_empty() {
         return 0;
@@ -92,12 +93,12 @@ pub fn sync(library: &mut Library, stock_dir: &Path) -> usize {
     let mut folders = FolderMirror::new(library);
     let mut added = 0;
     for item in books {
-        let file = item.epub.clone().expect("filtered on epub above");
+        let kind = item.book.clone().expect("filtered on book above");
         let parent = folders.mirror(library, &items, &item.parent);
-        match library.documents.iter_mut().find(|d| matches!(&d.kind, DocumentKind::Ebook { file: known } if known == &file)) {
+        match library.documents.iter_mut().find(|d| d.kind.book_file() == kind.book_file()) {
             Some(existing) => existing.name.clone_from(&item.name),
             None => {
-                library.create_document(&item.name, DocumentKind::Ebook { file }, Some(parent));
+                library.create_document(&item.name, kind, Some(parent));
                 added += 1;
             }
         }
@@ -107,8 +108,8 @@ pub fn sync(library: &mut Library, stock_dir: &Path) -> usize {
 
 /// Drops entries for stock books that were deleted on the stock side.
 fn forget_vanished_books(library: &mut Library, stock_dir: &Path) {
-    library.documents.retain(|document| match &document.kind {
-        DocumentKind::Ebook { file } if file.starts_with(stock_dir) => file.is_file(),
+    library.documents.retain(|document| match document.kind.book_file() {
+        Some(file) if file.starts_with(stock_dir) => file.is_file(),
         _ => true,
     });
 }
@@ -152,11 +153,11 @@ impl FolderMirror {
 mod tests {
     use super::*;
 
-    fn write(dir: &Path, uuid: &str, name: &str, kind: &str, parent: &str, epub: bool) {
+    fn write(dir: &Path, uuid: &str, name: &str, kind: &str, parent: &str, books: &[&str]) {
         let json = format!(r#"{{"visibleName":"{name}","type":"{kind}","parent":"{parent}","deleted":false}}"#);
         std::fs::write(dir.join(format!("{uuid}.metadata")), json).unwrap();
-        if epub {
-            std::fs::write(dir.join(format!("{uuid}.epub")), b"epub").unwrap();
+        for extension in books {
+            std::fs::write(dir.join(format!("{uuid}.{extension}")), extension.as_bytes()).unwrap();
         }
     }
 
@@ -164,15 +165,19 @@ mod tests {
     fn mirrors_folders_with_books_and_skips_trash() {
         let dir = std::env::temp_dir().join(format!("marginalia-stock-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        write(&dir, "f1", "Novels", COLLECTION_TYPE, "", false);
-        write(&dir, "f2", "Empty", COLLECTION_TYPE, "", false);
-        write(&dir, "b1", "Dune", "DocumentType", "f1", true);
-        write(&dir, "b2", "Loose book", "DocumentType", "", true);
-        write(&dir, "b3", "Thrown away", "DocumentType", "trash", true);
-        write(&dir, "n1", "A notebook", "DocumentType", "", false);
+        write(&dir, "f1", "Novels", COLLECTION_TYPE, "", &[]);
+        write(&dir, "f2", "Empty", COLLECTION_TYPE, "", &[]);
+        write(&dir, "b1", "Dune", "DocumentType", "f1", &["epub", "pdf"]);
+        write(&dir, "b2", "Loose book", "DocumentType", "", &["epub"]);
+        write(&dir, "b3", "Thrown away", "DocumentType", "trash", &["epub"]);
+        write(&dir, "p1", "Paper", "DocumentType", "", &["pdf"]);
+        write(&dir, "n1", "A notebook", "DocumentType", "", &[]);
 
         let mut library = Library::default();
-        assert_eq!(sync(&mut library, &dir), 2);
+        assert_eq!(sync(&mut library, &dir), 3);
+        let kind_of = |name: &str| library.documents.iter().find(|d| d.name == name).unwrap().kind.label();
+        assert_eq!(kind_of("Dune"), "Ebook", "the EPUB wins over the stock app's PDF copy");
+        assert_eq!(kind_of("Paper"), "PDF");
         assert_eq!(sync(&mut library, &dir), 0, "a second sync adds nothing");
         let folder_names: Vec<_> = library.folders.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(folder_names.len(), 2, "only the mirror root and folders holding books: {folder_names:?}");

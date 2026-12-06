@@ -115,7 +115,7 @@ impl LibraryView {
                 let folder = self.folder.as_deref();
                 // At home, books live behind the Ebooks chip rather than among the notebooks.
                 let at_home = self.is_home();
-                let shown_here = |d: &DocumentMeta| d.parent.as_deref() == folder && !(at_home && is_ebook(d));
+                let shown_here = |d: &DocumentMeta| d.parent.as_deref() == folder && !(at_home && is_book(d));
                 let ebooks = at_home.then_some(Card::Collection(Section::Ebooks));
                 ebooks
                     .into_iter()
@@ -125,7 +125,7 @@ impl LibraryView {
             }
             Section::Favorites => documents(&|d| d.favorite),
             Section::Notebooks => documents(&|d| matches!(d.kind, DocumentKind::Notebook | DocumentKind::QuickNote)),
-            Section::Ebooks => documents(&is_ebook),
+            Section::Ebooks => documents(&is_book),
             Section::AiNotes => documents(&|d| d.kind == DocumentKind::AiNote),
         }
     }
@@ -568,7 +568,7 @@ impl LibraryView {
         }
         if cards.is_empty() && chips.is_empty() {
             let message = match self.section {
-                Section::Ebooks => "Drop .epub files into the books folder to read them here",
+                Section::Ebooks => "Drop .epub or .pdf files into the books folder to read them here",
                 Section::Favorites => "Long-press a document to add it to favorites",
                 _ => "Nothing here yet. Tap + to create a notebook, quick note or AI note",
             };
@@ -617,9 +617,9 @@ impl LibraryView {
     }
 
     fn draw_document_preview(&mut self, canvas: &mut Canvas, ctx: &mut UiContext, preview: Rect, doc: &DocumentMeta) {
-        if let DocumentKind::Ebook { file } = &doc.kind {
+        if is_book(doc) {
             let (left, top) = (preview.x.round() as usize, preview.y.round() as usize);
-            if let Some(cover) = self.covers.get(&doc.id, file, preview.w as usize, preview.h as usize) {
+            if let Some(cover) = self.covers.get(&doc.id, &doc.kind, preview.w as usize, preview.h as usize) {
                 canvas.draw_gray(left, top, cover.width, cover.height, &cover.pixels);
                 draw_progress_bar(canvas, preview, doc);
                 return;
@@ -680,8 +680,9 @@ fn board_thumbnail(board: &crate::board::Board, width: u32, height: u32) -> Canv
     small
 }
 
-fn is_ebook(doc: &DocumentMeta) -> bool {
-    matches!(doc.kind, DocumentKind::Ebook { .. })
+/// EPUBs and PDFs, which live behind the Ebooks chip.
+fn is_book(doc: &DocumentMeta) -> bool {
+    doc.kind.book_file().is_some()
 }
 
 fn section_entry(section: Section) -> Option<&'static (Section, &'static str, Icon)> {

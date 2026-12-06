@@ -1,7 +1,10 @@
 use crate::ink::{Author, Stroke};
 use crate::reader::Position;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub const EPUB_EXTENSION: &str = "epub";
+pub const PDF_EXTENSION: &str = "pdf";
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type ItemId = String;
@@ -14,6 +17,8 @@ pub enum DocumentKind {
     /// A canvas the AI can read and draw on, following handwritten instructions.
     AiNote,
     Ebook { file: PathBuf },
+    /// A PDF: fixed pages you can write on, like a notebook's.
+    Pdf { file: PathBuf },
     /// A tall page shared live with the computer (`marginalia --board`).
     Board,
 }
@@ -25,12 +30,31 @@ impl DocumentKind {
             DocumentKind::QuickNote => "Quick note",
             DocumentKind::AiNote => "AI note",
             DocumentKind::Ebook { .. } => "Ebook",
+            DocumentKind::Pdf { .. } => "PDF",
             DocumentKind::Board => "Board",
         }
     }
 
     pub fn has_pages(&self) -> bool {
         !matches!(self, DocumentKind::Ebook { .. })
+    }
+
+    /// The file behind a book (EPUB or PDF); notebooks have none.
+    pub fn book_file(&self) -> Option<&Path> {
+        match self {
+            DocumentKind::Ebook { file } | DocumentKind::Pdf { file } => Some(file),
+            _ => None,
+        }
+    }
+
+    /// The kind for a book file, from its extension; `None` if Marginalia can't read it.
+    pub fn for_book_file(file: &Path) -> Option<Self> {
+        let extension = file.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.as_str() {
+            EPUB_EXTENSION => Some(DocumentKind::Ebook { file: file.to_owned() }),
+            PDF_EXTENSION => Some(DocumentKind::Pdf { file: file.to_owned() }),
+            _ => None,
+        }
     }
 }
 

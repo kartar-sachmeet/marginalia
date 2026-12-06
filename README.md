@@ -15,6 +15,10 @@ Ebooks chip beside the folder chips, and notebooks straight below as covers), an
 - **Web articles.** `tools/marginalia-send <url>` cleans up a web page on the computer (Readability,
   as in Firefox's reader view), keeps its photos, charts (inline SVG charts too), diagrams and
   tables, and sends it to the tablet as an EPUB in the "Web articles" folder. See below.
+- **PDFs.** PDFs open as pages you write on, like a notebook's: every pen, both erasers,
+  the lasso, undo and Ask AI (which sees the PDF page and your ink). Pages render in the
+  background, the next one ahead of time; the card shows the first page and how far you've
+  read. Your ink is kept beside the PDF, which is never modified.
 - **Pictures in books.** The reader shows images in EPUBs, scaled to the text column and never
   split across pages; tables read row by row and code keeps its line breaks.
 - **Book covers** on library cards, decoded in the background and cached at card size, with
@@ -61,19 +65,22 @@ Ebooks chip beside the folder chips, and notebooks straight below as covers), an
 ```sh
 cargo run --release
 cargo run --release -- --import ~/Books/some-book.epub
+cargo run --release -- --import ~/Papers/some-paper.pdf
 ```
 
 Mouse = pen tip, right mouse = eraser end, Shift/Ctrl = heavy/light pressure,
 scroll wheel or arrow keys = turn page, Esc = back, M = quick menu.
 
 Data lives in `~/.local/share/marginalia` (override with `MARGINALIA_HOME`). Drop `.epub`
-files into its `books/` folder and they appear under **Ebooks**.
+and `.pdf` files into its `books/` folder and they appear under **Ebooks**. EPUBs and PDFs
+from the stock reMarkable library show up too, under a "reMarkable" folder.
 
 Check the UI without a window:
 
 ```sh
 cargo run --release -- --screenshot reader-settings /tmp/shot.png
 # scenes: library notebook lasso ai-panel ai-note reader reader-settings contents reader-notes tablet tablet-connected
+#         pdf library-pdf, or pdf:<file.pdf>[:<page>] to open any PDF at a page
 ```
 
 ## AI setup
@@ -208,21 +215,28 @@ tablet), `RM_MONITOR`. Other remouse flags go in `REMOUSE_ARGS`, e.g. `REMOUSE_A
 | Library, folders, favorites, move/delete, quick notes, book covers | done |
 | Notebooks: pens, pressure, erasers, lasso, undo, templates, page corner | done |
 | EPUB reader: phased reflow, linked contents, pen notes on pages, settings | done |
-| Stock library: EPUBs from the reMarkable app appear under a "reMarkable" folder | done |
+| Stock library: EPUBs and PDFs from the reMarkable app appear under a "reMarkable" folder | done |
+| PDFs: pages to write on, background rendering with prefetch, covers, progress | done; first on-device trial next |
 | AI panel, AI notes, AI drawing; Claude / Gemini / ChatGPT / OpenRouter | done; needs a key to exercise |
 | On-device backend (Qt epaper plugin, evdev pen/touch, Pen-mode ink, quick menu) | running on 3.29.1; being tuned |
 | Tablet mode + host script | remouse verified against the tablet; first on-device trial next |
 | Web articles: clipper, send script, pictures in the reader | done; first on-device trial next |
-| PDF, handwriting-to-text, renaming via handwriting | later |
+| PDF zoom and margin cropping, PDF table of contents | next |
+| Handwriting-to-text, renaming via handwriting | later |
 
 Timings on a laptop (release build, 1,240-page book, after a font size change):
 visible page ready in ~6 ms, next page on demand ~0.1 ms, reading chapter ~8 ms,
 whole book in the background ~80 ms. The rM2's CPU is much slower; expect these to be
 10–30× longer there. That needs measuring on the device.
 
+PDF pages take about 55–110 ms each on a laptop (a 25-page LaTeX paper, at panel size),
+so expect roughly 0.5–3 s on the tablet; the page after the one you're reading is
+rendered ahead, so reading in order rarely waits.
+
 ```sh
 cargo test                                                  # unit + integration tests
 cargo test --release reflow_timing -- --ignored --nocapture # timings above
+MARGINALIA_PDF=paper.pdf cargo test --release pdf_timing -- --ignored --nocapture
 ```
 
 ## Layout
@@ -232,9 +246,10 @@ src/gfx        canvas, text (with glyph fallback), icons, grayscale images
 src/ink        strokes, pressure, erasers, lasso, undo
 src/library    folders/documents model, JSON store with atomic writes
 src/reader     EPUB parsing (text + images), page layout, phased paginator, page cache
+src/pdf        PDF title and page rendering (hayro, pure Rust), background page renderer
 src/clipper    web article → EPUB (desktop build only)
 src/ai         provider choice, HTTP client + per-service wire formats, ask + canvas-drawing requests
-src/ui         library, notebook, reader, AI panel, tablet mode, app shell
+src/ui         library, notebook (also PDFs), reader, AI panel, tablet mode, app shell
 src/platform   emulator (desktop) and device (evdev input, touch gestures, display link)
 device/        marginalia-display (Qt e-ink front end) and the on-tablet run script
 tools/         build-device, marginalia-device, marginalia-tablet (+ remouse-pen), marginalia-send
