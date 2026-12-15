@@ -1,13 +1,16 @@
-//! The ebook reader: instant page turns, instant reflow after font changes,
-//! a linked table of contents, pen notes written straight onto pages, the
-//! next-page pen corner and the AI panel.
+//! The reader, for ebooks and PDFs: pen notes written straight onto pages, the
+//! next-page pen corners, the lasso, the AI panel and the magnifier. Ebooks
+//! also get instant reflow after font changes and a linked table of contents.
 //!
 //! The pen only writes, and never turns the page by itself: pages turn with the
 //! pen through the dog-ear corners (bottom-left back, bottom-right forward),
 //! and tapping the page number shows the bars. The eraser end erases notes.
 //! Fingers tap and swipe to turn pages but never write.
 //!
-//! Beside the page number sit the lasso and the AI button. The lasso hides the
+//! Beside the page number sit the lasso, the AI button and the magnifier. The
+//! magnifier docks a pane at the bottom, like the AI panel, and draws the page
+//! smaller above it; the pane shows whatever the pen hovers over enlarged. The
+//! lasso hides the
 //! AI panel; after a loop you write the request right on the page and tap the
 //! "To AI" flag (see `lasso_context`). The helper's marks land on the page as
 //! AI ink and text, its worked answer on the helper sheet.
@@ -17,7 +20,10 @@ use super::ai_drawing::handwriting_png;
 use super::ai_panel::{AiPanel, PanelEvent, PanelMode, PanelOutcome, AI_IMAGE_MAX_EDGE};
 use super::lasso_context::{ContextAction, ContextPart, LassoContext};
 use super::page_render::draw_text_item;
+use super::pdf_zoom::{PageMapping, PageZoom};
+use super::magnifier::{Magnifier, ZOOM};
 use super::page_corner::{CornerResult, PageCorner, Side};
+use super::reader_pages::{BookPages, Pages, PdfPages};
 use super::theme::*;
 use super::widgets::{hline, icon_button, popover, text_button};
 use super::{Action, UiContext};
@@ -28,18 +34,15 @@ use crate::gfx::icons::Icon;
 use crate::gfx::text::Align;
 use crate::gfx::{Canvas, Face, Gray, TextRenderer};
 use crate::ink::eraser::erase_at;
-use crate::ink::lasso::point_in_polygon;
 use crate::ink::{InkTool, Stroke, StrokePoint};
 use crate::input::{classify_swipe, InputEvent, Key, PenEnd, Phase, SwipeDirection};
-use crate::library::{BookAnnotations, DocumentKind, ItemId, ReadingProgress};
+use crate::library::{BookAnnotations, DocumentKind, ItemId, NotebookContent, ReadingProgress, TextItem};
 use crate::reader::layout::{FONT_STEP_PX, MARGIN_STEP, MAX_FONT_PX, MAX_MARGIN, MIN_FONT_PX, MIN_MARGIN};
 use crate::reader::images::BookImages;
-use crate::reader::render::{render_page, PageCache};
-use crate::reader::{Book, FontFamily, LayoutSettings, PageLayout, Paginator, Position};
+use crate::reader::{Book, FontFamily, LayoutSettings, Paginator, Position};
 use std::sync::Arc;
 use std::time::Instant;
 
-const RENDERED_PAGE_CACHE: usize = 6;
 const CONTENTS_ROW_HEIGHT: f32 = 96.0;
 const CONTENTS_SIDE_PADDING: f32 = 48.0;
 /// Extra indent per nesting level of the table of contents.
@@ -65,7 +68,7 @@ const MIN_LASSO_EDGE: f32 = 20.0;
 /// Margin kept around the lassoed region in the crop sent to the AI.
 const SELECTION_CROP_MARGIN: f32 = 16.0;
 const LASSO_LINE_WIDTH: f32 = 2.0;
-/// The lasso and AI buttons beside the page number.
+/// The lasso, AI and magnifier buttons beside the page number.
 const FOOTER_BUTTON: f32 = 64.0;
 const FOOTER_BUTTON_GAP: f32 = 20.0;
 
@@ -100,11 +103,10 @@ enum SettingsControl {
 
 pub struct ReaderView {
     id: ItemId,
-    paginator: Paginator,
+    pages: Pages,
+    /// Where you are: the start of the page shown (for an ebook, possibly
+    /// inside it, after a reflow moved the page breaks).
     position: Position,
-    page: PageLayout,
-    cache: PageCache,
-    images: BookImages,
     chrome: bool,
     settings_open: bool,
     contents: Option<ContentsList>,
@@ -122,31 +124,53 @@ pub struct ReaderView {
     panel_hidden_for_lasso: bool,
     /// The page a helper request is about, so its marks land there even after a page turn.
     help_page: Option<Position>,
+    magnifier: Magnifier,
+    /// The full-size page with its notes, while the magnifier shows it smaller.
+    page_image: Option<Canvas>,
+    /// The PDF page shown arrived while the pen was busy; show it once it lifts.
+    page_arrived: bool,
+    /// How far a PDF is zoomed in, and where.
+    zoom: PageZoom,
+    /// The zoom and finger midpoint when the current pinch began.
+    pinch: Option<(PageZoom, Point)>,
+    /// The zoom level on the badge shown while pinching, in steps.
+    zoom_badge: Option<u32>,
+    /// What to show once the sharp zoomed view arrives (a redraw or a page turn).
+    after_view: Option<Action>,
 }
 
 impl ReaderView {
     pub fn open(id: ItemId, ctx: &mut UiContext) -> Result<Self, String> {
         let meta = ctx.library.document(&id).ok_or("document not found")?.clone();
-        let DocumentKind::Ebook { file } = &meta.kind else { return Err("not an ebook".into()) };
-        let book = Arc::new(Book::load(file).map_err(|e| e.to_string())?);
-        let mut position = meta.position.unwrap_or_default();
-        if position.chapter >= book.chapters.len() {
-            position = Position::default();
+        let saved = meta.position.unwrap_or_default();
+        let (pages, position) = match &meta.kind {
+            DocumentKind::Ebook { file } => {
+                let book = Arc::new(Book::load(file).map_err(|e| e.to_string())?);
+                let position = if saved.chapter < book.chapters.len() { saved } else { Position::default() };
+                let images = BookImages::new(book.clone());
+                let paginator = Paginator::new(book, ctx.text.fonts().clone(), ctx.library.reader_settings, position);
+                (Pages::Book(BookPages::new(paginator, images, position)), position)
+            }
+            DocumentKind::Pdf { file } => {
+                // PDFs used to open as notebooks, which kept the page in `last_page`.
+                let saved = meta.position.unwrap_or(Position::chapter_start(meta.last_page));
+                let (pdf, position) = PdfPages::open(file, meta.name.clone(), saved).map_err(|e| e.to_string())?;
+                (Pages::Pdf(pdf), position)
+            }
+            _ => return Err("not a book".into()),
+        };
+        let mut annotations = ctx.store.load_annotations(&id);
+        if matches!(pages, Pages::Pdf(_)) && annotations.pages.is_empty() {
+            annotations = notes_from_pdf_notebook(ctx.store.load_notebook(&id));
         }
-        let images = BookImages::new(book.clone());
-        let mut paginator = Paginator::new(book, ctx.text.fonts().clone(), ctx.library.reader_settings, position);
-        let page = paginator.page_at(position);
         Ok(Self {
             id: id.clone(),
-            paginator,
+            pages,
             position,
-            page,
-            cache: PageCache::new(RENDERED_PAGE_CACHE),
-            images,
             chrome: false,
             settings_open: false,
             contents: None,
-            annotations: ctx.store.load_annotations(&id),
+            annotations,
             ai: AiPanel::new(PanelMode::Ask, ctx.store.load_notes(&id)).with_helper(ctx.store.load_helper_sheet(&id)),
             previous_corner: PageCorner::new(Side::Left),
             next_corner: PageCorner::new(Side::Right),
@@ -157,11 +181,18 @@ impl ReaderView {
             lasso: LassoContext::new(),
             panel_hidden_for_lasso: false,
             help_page: None,
+            magnifier: Magnifier::default(),
+            page_image: None,
+            page_arrived: false,
+            zoom: PageZoom::FIT,
+            pinch: None,
+            zoom_badge: None,
+            after_view: None,
         })
     }
 
     pub fn save(&mut self, ctx: &mut UiContext) {
-        let progress = self.paginator.page_number(self.position).map(|(page, pages)| ReadingProgress { page, pages });
+        let progress = self.pages.page_number(self.position).map(|(page, pages)| ReadingProgress { page, pages });
         if let Some(meta) = ctx.library.document_mut(&self.id) {
             meta.position = Some(self.position);
             // Still laying out: keep the last known page rather than none.
@@ -193,17 +224,33 @@ impl ReaderView {
 
     fn go_to(&mut self, position: Position) {
         self.position = position;
-        self.page = self.paginator.page_at(position);
+        self.pages.go_to(position);
+        self.pages.request_view(self.zoom);
+    }
+
+    /// Shows the page just turned to: with the page refresh if it is ready,
+    /// otherwise "Loading page…" in a normal update until it arrives. Zoomed in,
+    /// the old page stays until the sharp zoomed view is drawn: one update, not two.
+    fn turned(&mut self) -> Action {
+        if !self.zoom.is_fit() {
+            return self.when_view_ready(Action::TurnedPage);
+        }
+        if self.pages.is_ready() {
+            Action::TurnedPage
+        } else {
+            Action::Redraw
+        }
     }
 
     fn next_page(&mut self) -> Action {
         if !self.lasso.allows_page_turns() {
             return Action::None;
         }
-        match self.paginator.next_start(&self.page) {
+        match self.pages.next_start() {
             Some(next) => {
+                self.zoom = self.zoom.at_top();
                 self.go_to(next);
-                Action::TurnedPage
+                self.turned()
             }
             None => Action::None,
         }
@@ -213,21 +260,23 @@ impl ReaderView {
         if !self.lasso.allows_page_turns() {
             return Action::None;
         }
-        match self.paginator.previous_start(self.position) {
+        match self.pages.previous_start(self.position) {
             Some(previous) => {
+                self.zoom = self.zoom.at_bottom();
                 self.go_to(previous);
-                Action::TurnedPage
+                self.turned()
             }
             None => Action::None,
         }
     }
 
     fn apply_settings(&mut self, settings: LayoutSettings, ctx: &mut UiContext) {
+        let Some(book) = self.pages.as_book_mut() else { return };
         let started = Instant::now();
-        self.paginator.reflow(settings, self.position);
-        self.cache.clear();
+        book.paginator.reflow(settings, self.position);
+        book.cache.clear();
+        book.page = book.paginator.page_at(self.position);
         self.contents = None;
-        self.page = self.paginator.page_at(self.position);
         self.last_reflow_ms = Some(started.elapsed().as_millis());
         ctx.library.reader_settings = settings;
         ctx.save_library();
@@ -293,7 +342,8 @@ impl ReaderView {
 
     fn open_contents(&mut self) {
         let per_screen = Self::contents_rows_per_screen().max(1);
-        let current = self.paginator.book().contents_index_at(self.position).unwrap_or(0);
+        let Some(book) = self.pages.as_book() else { return };
+        let current = book.paginator.book().contents_index_at(self.position).unwrap_or(0);
         self.contents = Some(ContentsList { first: current / per_screen * per_screen });
     }
 
@@ -307,14 +357,195 @@ impl ReaderView {
                 self.save(ctx);
                 Action::Home
             }
+            InputEvent::Hover { pos } => self.hover(pos, canvas),
             InputEvent::Pen { phase, pos, pressure, end } => self.handle_pen(phase, pos, pressure, end, canvas, ctx),
+            InputEvent::Pinch { phase, center, scale } => self.pinch(phase, center, scale, canvas, &mut ctx.text),
             // Handled by the app before it reaches any screen.
-            InputEvent::Key(Key::Menu) => Action::None,
+            InputEvent::Key(Key::Menu) | InputEvent::PowerButton | InputEvent::Woke => Action::None,
+        };
+        // The lasso and the magnifier work on the whole page.
+        let action = if !self.zoom.is_fit() && (self.lasso.is_active() || self.magnifier.is_on()) {
+            self.zoom = PageZoom::FIT;
+            self.pages.request_view(self.zoom);
+            Action::Redraw
+        } else {
+            action
         };
         if std::mem::take(&mut self.send_requested) && self.send_to_ai(ctx) {
             return Action::TurnedPage;
         }
         action
+    }
+
+    /// The pen hovering over the page: the magnifier shows what is under it,
+    /// and a PDF is asked for a sharp picture of the same area.
+    fn hover(&mut self, pos: Option<Point>, canvas: &mut Canvas) -> Action {
+        let Some(source) = pos.and_then(|pos| self.magnifier.follow(pos)) else { return Action::None };
+        self.refresh_magnifier(canvas, source)
+    }
+
+    /// Shows `source` in the magnifier. PDFs wait for the sharp picture and show
+    /// only that: a blurry copy first would mean two e-ink updates per move.
+    fn refresh_magnifier(&mut self, canvas: &mut Canvas, source: Rect) -> Action {
+        if self.pages.magnify(source, ZOOM) {
+            return Action::None;
+        }
+        let Some(page) = &self.page_image else { return Action::None };
+        self.magnifier.show(canvas, page.pixmap());
+        Action::Painted
+    }
+
+    /// Opens or closes the magnifier. It takes the AI panel's place at the
+    /// bottom, so the panel and the lasso make way.
+    fn toggle_magnifier(&mut self) -> Action {
+        self.magnifier.toggle();
+        if self.magnifier.is_on() {
+            self.lasso.reset();
+            self.panel_hidden_for_lasso = false;
+            self.ai.visible = false;
+        }
+        Action::Redraw
+    }
+
+    /// Where the page area ends: above the AI panel or the magnifier, if open.
+    fn page_bottom(&self) -> f32 {
+        self.ai.top().min(self.magnifier.page_bottom())
+    }
+
+    /// Where the page is on screen: smaller above the magnifier, larger when
+    /// zoomed in, or filling it.
+    fn mapping(&self) -> PageMapping {
+        if self.magnifier.is_on() {
+            let page = self.magnifier.page_rect();
+            return PageMapping { scale: self.magnifier.page_scale(), shift: Point::new(page.x, page.y) };
+        }
+        self.zoom.mapping()
+    }
+
+    /// A stroke drawn on the page as shown, as it would be on the full-size page.
+    fn to_page_stroke(&self, mut stroke: Stroke) -> Stroke {
+        let mapping = self.mapping();
+        for point in &mut stroke.points {
+            let page = mapping.to_page(point.pos());
+            (point.x, point.y) = (page.x, page.y);
+        }
+        stroke.width /= mapping.scale;
+        stroke
+    }
+
+    // ----- pinch to zoom (PDFs) ---------------------------------------------------
+
+    fn can_zoom(&self) -> bool {
+        self.pages.as_book().is_none() && !self.magnifier.is_on() && !self.lasso.is_active() && self.contents.is_none()
+    }
+
+    /// Two fingers zoom and move the page. While they move only a small badge
+    /// with the zoom level changes (redrawing the page each time would flash
+    /// the e-ink); the page is drawn sharp at the new zoom once they lift.
+    fn pinch(&mut self, phase: Phase, center: Point, scale: f32, canvas: &mut Canvas, text: &mut TextRenderer) -> Action {
+        if !self.can_zoom() {
+            return Action::None;
+        }
+        if phase == Phase::Down {
+            self.pinch = Some((self.zoom, center));
+            return Action::None;
+        }
+        let Some((start, from)) = self.pinch else { return Action::None };
+        let zoom = PageZoom::pinched(start, from, center, scale);
+        if phase == Phase::Move {
+            self.zoom = zoom;
+            return self.draw_zoom_badge(canvas, text);
+        }
+        self.pinch = None;
+        self.set_zoom(zoom.settled())
+    }
+
+    /// Shows the page at `zoom` once its sharp picture is ready.
+    fn set_zoom(&mut self, zoom: PageZoom) -> Action {
+        self.zoom = zoom;
+        self.pages.request_view(zoom);
+        if zoom.is_fit() {
+            self.after_view = None;
+            return Action::Redraw;
+        }
+        self.when_view_ready(Action::Redraw)
+    }
+
+    /// `action` now if the zoomed view is drawn, otherwise once it arrives.
+    fn when_view_ready(&mut self, action: Action) -> Action {
+        if self.pages.view_image(self.zoom).is_some() {
+            return action;
+        }
+        // A page turn waiting stays a page turn.
+        if self.after_view != Some(Action::TurnedPage) {
+            self.after_view = Some(action);
+        }
+        Action::None
+    }
+
+    /// The zoom level, in a small box under the clock, while fingers pinch.
+    fn draw_zoom_badge(&mut self, canvas: &mut Canvas, text: &mut TextRenderer) -> Action {
+        const BADGE: (f32, f32) = (180.0, 64.0);
+        const BADGE_TOP: f32 = 56.0;
+        const STEP_PERCENT: u32 = 10;
+        let percent = (self.zoom.percent() + STEP_PERCENT / 2) / STEP_PERCENT * STEP_PERCENT;
+        if self.zoom_badge == Some(percent) {
+            return Action::None;
+        }
+        self.zoom_badge = Some(percent);
+        let rect = Rect::new((SCREEN_WIDTH as f32 - BADGE.0) / 2.0, BADGE_TOP, BADGE.0, BADGE.1);
+        popover(canvas, rect);
+        text.draw_label(canvas, Face::SansBold, UI_FONT_PX, rect, &format!("{percent}%"), Gray::BLACK, Align::Center);
+        Action::Painted
+    }
+
+    /// The page as zoomed: the sharp picture with the notes enlarged over it,
+    /// or until that arrives, the page as drawn blown up.
+    fn draw_zoomed_page(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
+        let (visible, scale) = (self.zoom.visible(), self.zoom.scale());
+        if let Some(Some(image)) = self.pages.view_image(self.zoom) {
+            canvas.clear(Gray::WHITE);
+            canvas.draw_gray(0, 0, image.width, image.height, &image.pixels);
+            let (start, end) = self.pages.span();
+            for stroke in self.annotations.on_page(start, end) {
+                enlarged_stroke(stroke, visible, scale).render(canvas);
+            }
+            for item in self.annotations.texts_on_page(start, end) {
+                draw_text_item(canvas, &mut ctx.text, &enlarged_text(item, visible, scale));
+            }
+            return;
+        }
+        if self.pages.view_image(self.zoom).is_none() && self.after_view.is_none() {
+            self.pages.request_view(self.zoom);
+            self.after_view = Some(Action::Redraw);
+        }
+        if !self.pages.is_ready() {
+            self.pages.draw(canvas, &mut ctx.text, self.position);
+            return;
+        }
+        let page = self.page_with_notes(ctx);
+        canvas.clear(Gray::WHITE);
+        if let Ok(part) = page.crop(visible) {
+            canvas.draw_pixmap_scaled(&part, canvas.bounds());
+        }
+    }
+
+    /// Puts a sharp picture into the magnifier once it arrives, with the
+    /// page's notes drawn over it at the same size.
+    /// Returns whether the pane changed.
+    fn sharpen_magnifier(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) -> bool {
+        let Some((source, image)) = self.pages.take_magnified() else { return false };
+        let mut picture = Canvas::new(image.width as u32, image.height as u32);
+        picture.draw_gray(0, 0, image.width, image.height, &image.pixels);
+        let scale = image.width as f32 / source.w;
+        let (start, end) = self.pages.span();
+        for stroke in self.annotations.on_page(start, end) {
+            enlarged_stroke(stroke, source, scale).render(&mut picture);
+        }
+        for item in self.annotations.texts_on_page(start, end) {
+            draw_text_item(&mut picture, &mut ctx.text, &enlarged_text(item, source, scale));
+        }
+        self.magnifier.sharpen(canvas, source, picture.pixmap())
     }
 
     /// Asks the helper about this page, with whatever the lasso collected and
@@ -324,8 +555,8 @@ impl ReaderView {
         if !self.ai.can_send_selection() {
             return false;
         }
-        let page_text = self.paginator.book().text_between(self.page.start, self.page.end);
-        let book_title = self.paginator.book().title.clone();
+        let page_text = self.pages.text();
+        let book_title = self.pages.title().to_owned();
         let mut gridded = self.page_with_notes(ctx);
         add_coordinate_grid(&mut gridded, &mut ctx.text);
         let page_image = match gridded.region_png(gridded.bounds(), Some(AI_IMAGE_MAX_EDGE)) {
@@ -335,7 +566,7 @@ impl ReaderView {
                 return false;
             }
         };
-        let current_page = self.page.start;
+        let current_page = self.pages.start();
         let selections = self
             .lasso
             .parts()
@@ -367,7 +598,7 @@ impl ReaderView {
     /// "Thinking…", and go back to the page the lasso started on. The panel
     /// opens when the answer arrives.
     fn finish_lasso_send(&mut self, ctx: &mut UiContext) -> bool {
-        let asked_on = self.page.start;
+        let asked_on = self.pages.start();
         let sent = self.lasso.sent(asked_on);
         for stroke in sent.instruction {
             self.annotations.add(asked_on, stroke);
@@ -391,21 +622,13 @@ impl ReaderView {
     fn context_part(&mut self, polygon: Vec<Point>, bounds: Rect, ctx: &mut UiContext) -> Option<ContextPart> {
         let page = self.page_with_notes(ctx);
         let (png, _, _) = page.region_png(bounds.inflate(SELECTION_CROP_MARGIN), Some(AI_IMAGE_MAX_EDGE)).ok()?;
-        let words: Vec<&str> = self
-            .page
-            .words
-            .iter()
-            // A point inside the word's first letter, halfway up the x-height.
-            .filter(|word| point_in_polygon(Point::new(word.x + word.px * 0.3, word.baseline - word.px * 0.3), &polygon))
-            .map(|word| word.text.as_str())
-            .collect();
         Some(ContextPart {
-            page_start: self.page.start,
-            page_number: self.paginator.page_number(self.position).map(|(page, _)| page),
+            page_start: self.pages.start(),
+            page_number: self.pages.page_number(self.position).map(|(page, _)| page),
+            text: self.pages.words_inside(&polygon),
             polygon,
             bounds,
             png,
-            text: words.join(" "),
         })
     }
 
@@ -413,11 +636,12 @@ impl ReaderView {
         match self.gesture {
             Gesture::Panel => return self.panel_event(phase, pos, pressure, end, canvas),
             Gesture::Corner(side) => {
+                let bottom = self.page_bottom();
                 let corner = match side {
                     Side::Left => &mut self.previous_corner,
                     Side::Right => &mut self.next_corner,
                 };
-                let result = corner.handle(phase, pos, self.ai.top());
+                let result = corner.handle(phase, pos, bottom);
                 if phase == Phase::Up {
                     self.gesture = Gesture::Idle;
                 }
@@ -449,6 +673,9 @@ impl ReaderView {
         if phase != Phase::Down {
             return Action::None;
         }
+        if self.magnifier.contains(pos) {
+            return if self.magnifier.is_close_button(pos) { self.toggle_magnifier() } else { Action::None };
+        }
         if self.ai.contains(pos) {
             if end == PenEnd::Finger && self.ai.is_writing_area(pos) {
                 return Action::None;
@@ -460,14 +687,15 @@ impl ReaderView {
             if let Some(action) = self.press_footer(pos) {
                 return action;
             }
-            if let Some(action) = self.lasso.press(pos, self.page.start) {
+            if let Some(action) = self.lasso.press(pos, self.pages.start()) {
                 return self.lasso_action(action);
             }
         }
         if end == PenEnd::Tip && self.contents.is_none() && self.lasso.allows_page_turns() {
+            let bottom = self.page_bottom();
             for side in [Side::Left, Side::Right] {
                 let corner = if side == Side::Left { &mut self.previous_corner } else { &mut self.next_corner };
-                if let CornerResult::Consumed = corner.handle(phase, pos, self.ai.top()) {
+                if let CornerResult::Consumed = corner.handle(phase, pos, bottom) {
                     self.gesture = Gesture::Corner(side);
                     return Action::None;
                 }
@@ -486,7 +714,7 @@ impl ReaderView {
                 return Action::Redraw;
             }
             PenEnd::Tip if self.lasso.wants_loop() => Gesture::Lasso(vec![pos]),
-            PenEnd::Tip => Gesture::Ink(Self::start_stroke(pos, pressure)),
+            PenEnd::Tip => Gesture::Ink(Self::start_stroke(pos, pressure, self.mapping().scale)),
             PenEnd::Eraser => {
                 self.gesture = Gesture::Erase;
                 return self.erase(pos, &mut ctx.text);
@@ -496,8 +724,10 @@ impl ReaderView {
         Action::None
     }
 
-    fn start_stroke(pos: Point, pressure: f32) -> Stroke {
-        let mut stroke = Stroke::new(ANNOTATION_TOOL, ANNOTATION_TOOL.default_width());
+    /// A new note stroke, drawn `scale` times its size (the page is smaller
+    /// while the magnifier is open, larger when zoomed in).
+    fn start_stroke(pos: Point, pressure: f32, scale: f32) -> Stroke {
+        let mut stroke = Stroke::new(ANNOTATION_TOOL, ANNOTATION_TOOL.default_width() * scale);
         stroke.points.push(StrokePoint { x: pos.x, y: pos.y, pressure });
         stroke
     }
@@ -509,25 +739,35 @@ impl ReaderView {
         Rect::new((SCREEN_WIDTH as f32 - WIDTH) / 2.0, SCREEN_HEIGHT as f32 - height, WIDTH, height)
     }
 
-    fn footer_button(left_of_page_number: bool) -> Rect {
+    /// A footer button `slot` places from the page number: negative to its
+    /// left, positive to its right.
+    fn footer_button(slot: isize) -> Rect {
         let number = Self::page_number_button();
-        let x = if left_of_page_number { number.x - FOOTER_BUTTON_GAP - FOOTER_BUTTON } else { number.right() + FOOTER_BUTTON_GAP };
+        let step = (FOOTER_BUTTON_GAP + FOOTER_BUTTON) * (slot.unsigned_abs() - 1) as f32;
+        let x = if slot < 0 { number.x - FOOTER_BUTTON_GAP - FOOTER_BUTTON - step } else { number.right() + FOOTER_BUTTON_GAP + step };
         Rect::new(x, number.y + (number.h - FOOTER_BUTTON) / 2.0, FOOTER_BUTTON, FOOTER_BUTTON)
     }
 
     fn lasso_button() -> Rect {
-        Self::footer_button(true)
+        Self::footer_button(-1)
     }
 
     fn ai_button() -> Rect {
-        Self::footer_button(false)
+        Self::footer_button(1)
     }
 
-    /// The lasso and AI buttons, with pen or finger.
+    fn magnifier_button() -> Rect {
+        Self::footer_button(2)
+    }
+
+    /// The lasso, AI and magnifier buttons, with pen or finger.
     fn press_footer(&mut self, pos: Point) -> Option<Action> {
+        if Self::magnifier_button().contains(pos) {
+            return Some(self.toggle_magnifier());
+        }
         if Self::lasso_button().contains(pos) {
             let was_active = self.lasso.is_active();
-            self.lasso.button_tapped(self.page.start);
+            self.lasso.button_tapped(self.pages.start());
             match (was_active, self.lasso.is_active()) {
                 (false, true) => self.hide_panel_for_lasso(),
                 (true, false) => self.restore_panel_after_lasso(),
@@ -550,9 +790,9 @@ impl ReaderView {
             ContextAction::Send => self.send_requested = true,
             ContextAction::Cancelled => self.restore_panel_after_lasso(),
             ContextAction::GoToPage(number) => {
-                if let Some(start) = self.paginator.start_of_page(number) {
+                if let Some(start) = self.pages.start_of_page(number) {
                     self.go_to(start);
-                    return Action::TurnedPage;
+                    return self.turned();
                 }
             }
         }
@@ -589,8 +829,16 @@ impl ReaderView {
                 if self.lasso.takes_writing() {
                     self.lasso.add_instruction(stroke);
                 } else {
-                    self.annotations.add(self.page.start, stroke);
+                    let stroke = self.to_page_stroke(stroke);
+                    let mut action = Action::None;
+                    if let Some(page) = &mut self.page_image {
+                        stroke.render(page);
+                        let source = self.magnifier.source();
+                        action = self.refresh_magnifier(canvas, source);
+                    }
+                    self.annotations.add(self.pages.start(), stroke);
                     self.save_annotations(ctx);
+                    return action;
                 }
             }
         }
@@ -620,12 +868,16 @@ impl ReaderView {
 
     fn erase(&mut self, pos: Point, text: &mut TextRenderer) -> Action {
         let mut changed = self.lasso.erase_instruction(pos);
-        for strokes in self.annotations.on_page_mut(self.page.start, self.page.end) {
-            changed |= erase_at(strokes, pos, ERASER_RADIUS);
+        // On a smaller or zoomed page the eraser covers the same spot on screen.
+        let mapping = self.mapping();
+        let (page_pos, radius) = (mapping.to_page(pos), ERASER_RADIUS / mapping.scale);
+        let (start, end) = self.pages.span();
+        for strokes in self.annotations.on_page_mut(start, end) {
+            changed |= erase_at(strokes, page_pos, radius);
         }
-        for texts in self.annotations.texts_on_page_mut(self.page.start, self.page.end) {
+        for texts in self.annotations.texts_on_page_mut(start, end) {
             let before = texts.len();
-            texts.retain(|item| !text_hit(text, item, pos, ERASER_RADIUS));
+            texts.retain(|item| !text_hit(text, item, page_pos, radius));
             changed |= texts.len() != before;
         }
         if changed {
@@ -641,7 +893,7 @@ impl ReaderView {
         }
         match self.ai.handle_pen(phase, pos, pressure, end) {
             PanelEvent::LassoRequested => {
-                self.lasso.start_single(self.page.start);
+                self.lasso.start_single(self.pages.start());
                 self.hide_panel_for_lasso();
                 // The panel already hid itself; it reopens if the lasso is cancelled.
                 self.panel_hidden_for_lasso = true;
@@ -677,9 +929,9 @@ impl ReaderView {
 
     /// A tap on the table of contents: page through it, or jump to a chapter.
     fn tap_contents(&mut self, pos: Point) -> Action {
-        let Some(list) = self.contents.as_mut() else { return Action::None };
+        let (Some(list), Some(book)) = (self.contents.as_mut(), self.pages.as_book()) else { return Action::None };
         let per_screen = Self::contents_rows_per_screen().max(1);
-        let total = self.paginator.book().contents.len();
+        let total = book.paginator.book().contents.len();
         if Self::contents_pager(false).contains(pos) {
             list.first = list.first.saturating_sub(per_screen);
             return Action::Redraw;
@@ -691,7 +943,7 @@ impl ReaderView {
             return Action::Redraw;
         }
         let slot = (0..per_screen).find(|&slot| Self::contents_row(slot).contains(pos));
-        let chapter = slot.and_then(|slot| self.paginator.book().contents.get(list.first + slot)).map(|entry| entry.chapter);
+        let chapter = slot.and_then(|slot| book.paginator.book().contents.get(list.first + slot)).map(|entry| entry.chapter);
         if let Some(chapter) = chapter {
             self.go_to(Position::chapter_start(chapter));
             self.contents = None;
@@ -700,7 +952,11 @@ impl ReaderView {
         Action::Redraw
     }
 
+    /// Zoomed in, a finger drag moves the page; otherwise a sideways one turns it.
     fn swipe(&mut self, start: Point, end: Point) -> Action {
+        if !self.zoom.is_fit() && self.can_zoom() {
+            return self.set_zoom(self.zoom.dragged(Point::new(end.x - start.x, end.y - start.y)));
+        }
         match classify_swipe(start, end) {
             Some(SwipeDirection::Forward) => self.next_page(),
             Some(SwipeDirection::Backward) => self.previous_page(),
@@ -714,22 +970,25 @@ impl ReaderView {
             self.save(ctx);
             return Some(Action::Home);
         }
-        if Self::top_button(0).contains(pos) {
+        let is_book = self.pages.as_book().is_some();
+        if is_book && Self::top_button(0).contains(pos) {
             self.settings_open = false;
             if self.contents.take().is_none() {
                 self.open_contents();
             }
             return Some(Action::Redraw);
         }
-        if Self::top_button(1).contains(pos) {
+        if is_book && Self::top_button(1).contains(pos) {
             self.settings_open = !self.settings_open;
             self.contents = None;
             return Some(Action::Redraw);
         }
         if self.settings_open && Self::settings_rect().contains(pos) {
-            if let Some((_, control)) = Self::settings_controls().into_iter().find(|(r, _)| r.contains(pos)) {
-                let settings = adjust(self.paginator.settings(), control);
-                if settings != self.paginator.settings() {
+            let current = self.pages.as_book().map(|book| book.paginator.settings());
+            let control = Self::settings_controls().into_iter().find(|(r, _)| r.contains(pos)).map(|(_, control)| control);
+            if let (Some(current), Some(control)) = (current, control) {
+                let settings = adjust(current, control);
+                if settings != current {
                     self.apply_settings(settings, ctx);
                 }
             }
@@ -743,7 +1002,7 @@ impl ReaderView {
 
     // ----- background work ----------------------------------------------------
 
-    pub fn tick(&mut self, ctx: &mut UiContext) -> Action {
+    pub fn tick(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) -> Action {
         let mut action = Action::None;
         if self.ai.auto_send_due() {
             self.send_to_ai(ctx);
@@ -764,18 +1023,39 @@ impl ReaderView {
             action = Action::Redraw;
         }
         self.save_sheet_if_changed(ctx);
-        let progress = self.paginator.progress();
-        if progress != self.last_progress {
-            self.last_progress = progress;
-            action = Action::Redraw;
+        // The footer shows pagination progress; don't redraw the screen for it
+        // mid-stroke or while the AI panel or magnifier covers the footer.
+        let footer_visible = !self.ai.visible && !self.magnifier.is_on() && matches!(self.gesture, Gesture::Idle);
+        if let Some(progress) = self.pages.as_book().map(|book| book.paginator.progress()).filter(|_| footer_visible) {
+            if progress != self.last_progress {
+                self.last_progress = progress;
+                action = Action::Redraw;
+            }
         }
-        self.prefetch_neighbour(ctx);
+        self.page_arrived |= self.pages.tick(&mut ctx.text, self.position);
+        if self.pages.take_view_arrived() {
+            if let Some(waiting) = self.after_view.take() {
+                action = waiting;
+            }
+        }
+        // Zoomed in, the page is drawn from its zoomed view, not the whole page.
+        if !self.zoom.is_fit() {
+            self.page_arrived = false;
+        }
+        // A page arriving mid-stroke would wipe the stroke from the screen.
+        if self.page_arrived && matches!(self.gesture, Gesture::Idle) {
+            self.page_arrived = false;
+            action = Action::TurnedPage;
+        }
+        if self.sharpen_magnifier(canvas, ctx) && action == Action::None {
+            action = Action::Painted;
+        }
         action
     }
 
     /// The helper's marks go on the page it was asked about; its worked answer on the sheet.
     fn apply_help(&mut self, reply: &HelperReply, ctx: &mut UiContext) {
-        let page = self.help_page.take().unwrap_or(self.page.start);
+        let page = self.help_page.take().unwrap_or(self.pages.start());
         let screen = Rect::new(0.0, 0.0, SCREEN_WIDTH as f32, SCREEN_HEIGHT as f32);
         for drawn in reply.page_items.iter().filter_map(|item| to_content(item, screen)) {
             match drawn {
@@ -787,45 +1067,38 @@ impl ReaderView {
         self.ai.add_to_sheet(reply, &mut ctx.text);
     }
 
-    /// Renders the next (then previous) page while idle, so turning is a blit.
-    fn prefetch_neighbour(&mut self, ctx: &mut UiContext) {
-        let next = self.paginator.next_start(&self.page);
-        let previous = (self.position != Position::default()).then(|| self.paginator.previous_start(self.position)).flatten();
-        for start in [next, previous].into_iter().flatten() {
-            if !self.cache.contains(start) {
-                let layout = self.paginator.page_at(start);
-                let rendered = render_page(&layout, &mut ctx.text, &mut self.images);
-                self.cache.insert(start, rendered);
-                return;
-            }
-        }
-    }
-
     // ----- drawing ------------------------------------------------------------
 
     fn draw_page_and_notes(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
-        if self.cache.get(self.position).is_none() {
-            let rendered = render_page(&self.page, &mut ctx.text, &mut self.images);
-            self.cache.insert(self.position, rendered);
-        }
-        let page = self.cache.get(self.position).expect("just inserted");
-        canvas.draw_pixmap_scaled(page.pixmap(), canvas.bounds());
-        for stroke in self.annotations.on_page(self.page.start, self.page.end) {
+        self.pages.draw(canvas, &mut ctx.text, self.position);
+        let (start, end) = self.pages.span();
+        for stroke in self.annotations.on_page(start, end) {
             stroke.render(canvas);
         }
-        for item in self.annotations.texts_on_page(self.page.start, self.page.end) {
+        for item in self.annotations.texts_on_page(start, end) {
             draw_text_item(canvas, &mut ctx.text, item);
         }
     }
 
     pub fn draw(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
-        self.draw_page_and_notes(canvas, ctx);
-        self.draw_footer(canvas, ctx);
+        self.zoom_badge = None;
+        if self.magnifier.is_on() {
+            self.draw_smaller_page(canvas, ctx);
+        } else {
+            self.page_image = None;
+            if self.zoom.is_fit() {
+                self.draw_page_and_notes(canvas, ctx);
+            } else {
+                self.draw_zoomed_page(canvas, ctx);
+            }
+            self.draw_footer(canvas, ctx);
+        }
         // The corners stay with the bars shown, so pages still turn.
         if self.contents.is_none() && self.lasso.allows_page_turns() {
-            self.previous_corner.draw(canvas, self.ai.top());
-            self.next_corner.draw(canvas, self.ai.top());
+            self.previous_corner.draw(canvas, self.page_bottom());
+            self.next_corner.draw(canvas, self.page_bottom());
         }
+        self.draw_magnifier(canvas, ctx);
         if self.chrome {
             self.draw_top_bar(canvas, ctx);
         }
@@ -836,14 +1109,32 @@ impl ReaderView {
         if self.settings_open {
             self.draw_settings(canvas, ctx);
         }
-        let page_count = self.paginator.page_number(self.position).map(|(_, pages)| pages);
-        self.lasso.draw(canvas, &mut ctx.text, self.page.start, page_count);
+        let page_count = self.pages.page_number(self.position).map(|(_, pages)| pages);
+        self.lasso.draw(canvas, &mut ctx.text, self.pages.start(), page_count);
         self.ai.draw(canvas, &mut ctx.text);
+    }
+
+    /// The page made smaller, fitted above the magnifier pane.
+    fn draw_smaller_page(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
+        let page = self.page_with_notes(ctx);
+        canvas.clear(Gray::WHITE);
+        canvas.draw_pixmap_scaled(page.pixmap(), self.magnifier.page_rect());
+        self.page_image = Some(page);
+    }
+
+    /// The pane showing part of the page enlarged; it covers the footer, so
+    /// it carries the page number.
+    fn draw_magnifier(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
+        let Some(page) = &self.page_image else { return };
+        let label = self.pages.page_number(self.position).map(|(page, pages)| format!("{page} of {pages}")).unwrap_or_default();
+        self.magnifier.draw(canvas, &mut ctx.text, page.pixmap(), &label);
+        let source = self.magnifier.source();
+        self.pages.magnify(source, ZOOM);
     }
 
     fn draw_footer(&self, canvas: &mut Canvas, ctx: &mut UiContext) {
         let (done, total) = self.last_progress;
-        let mut label = match self.paginator.page_number(self.position) {
+        let mut label = match self.pages.page_number(self.position) {
             Some((page, pages)) => format!("{page} of {pages}"),
             None => format!("Laying out… {done}/{total} chapters"),
         };
@@ -855,6 +1146,7 @@ impl ReaderView {
         ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, baseline_area, &label, Gray::MID, Align::Center);
         icon_button(canvas, Self::lasso_button(), Icon::Lasso, self.lasso.is_active());
         icon_button(canvas, Self::ai_button(), Icon::Sparkle, self.ai.visible);
+        icon_button(canvas, Self::magnifier_button(), Icon::Magnifier, self.magnifier.is_on());
     }
 
     fn draw_top_bar(&self, canvas: &mut Canvas, ctx: &mut UiContext) {
@@ -862,17 +1154,23 @@ impl ReaderView {
         canvas.fill_rect(bar, Gray::WHITE);
         hline(canvas, 0.0, TOPBAR_HEIGHT, SCREEN_WIDTH as f32, Gray::BLACK);
         icon_button(canvas, Self::back_button(), Icon::Back, false);
-        icon_button(canvas, Self::top_button(0), Icon::Menu, self.contents.is_some());
-        icon_button(canvas, Self::top_button(1), Icon::TextSize, self.settings_open);
+        // Ebooks have contents and type settings; a PDF's pages are fixed.
+        let title_end = if self.pages.as_book().is_some() {
+            icon_button(canvas, Self::top_button(0), Icon::Menu, self.contents.is_some());
+            icon_button(canvas, Self::top_button(1), Icon::TextSize, self.settings_open);
+            Self::top_button(1).x
+        } else {
+            SCREEN_WIDTH as f32
+        };
         let title_left = Self::back_button().right() + 24.0;
-        let title = Rect::new(title_left, 0.0, Self::top_button(1).x - title_left - 24.0, TOPBAR_HEIGHT);
-        ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title, &self.paginator.book().title, Gray::BLACK, Align::Left);
+        let title = Rect::new(title_left, 0.0, title_end - title_left - 24.0, TOPBAR_HEIGHT);
+        ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title, self.pages.title(), Gray::BLACK, Align::Left);
     }
 
     fn draw_contents(&self, canvas: &mut Canvas, ctx: &mut UiContext, first: usize) {
         let area = Self::contents_area();
         canvas.fill_rect(area, Gray::WHITE);
-        let book = self.paginator.book();
+        let Some(book) = self.pages.as_book().map(|pages| pages.paginator.book()) else { return };
         let current = book.contents_index_at(self.position);
         let per_screen = Self::contents_rows_per_screen().max(1);
         for (slot, (index, entry)) in book.contents.iter().enumerate().skip(first).take(per_screen).enumerate() {
@@ -897,7 +1195,7 @@ impl ReaderView {
     }
 
     fn draw_settings(&self, canvas: &mut Canvas, ctx: &mut UiContext) {
-        let settings = self.paginator.settings();
+        let Some(settings) = self.pages.as_book().map(|book| book.paginator.settings()) else { return };
         let area = Self::settings_rect();
         popover(canvas, area);
         let labels = [
@@ -942,4 +1240,37 @@ fn adjust(mut settings: LayoutSettings, control: SettingsControl) -> LayoutSetti
         SettingsControl::Justify => settings.justify = !settings.justify,
     }
     settings
+}
+
+/// A stroke moved and scaled into a picture of `source` (screen area) drawn
+/// `scale` times larger.
+fn enlarged_stroke(stroke: &Stroke, source: Rect, scale: f32) -> Stroke {
+    let mut enlarged = stroke.clone();
+    enlarged.width *= scale;
+    for point in &mut enlarged.points {
+        point.x = (point.x - source.x) * scale;
+        point.y = (point.y - source.y) * scale;
+    }
+    enlarged
+}
+
+fn enlarged_text(item: &TextItem, source: Rect, scale: f32) -> TextItem {
+    TextItem { x: (item.x - source.x) * scale, y: (item.y - source.y) * scale, width: item.width * scale, size: item.size * scale, ..item.clone() }
+}
+
+/// PDFs used to open as notebooks, one ink page per PDF page; their ink
+/// becomes notes on the same pages.
+fn notes_from_pdf_notebook(notebook: Option<NotebookContent>) -> BookAnnotations {
+    let mut annotations = BookAnnotations::default();
+    for (index, page) in notebook.into_iter().flat_map(|content| content.pages).enumerate() {
+        let anchor = Position::chapter_start(index);
+        for stroke in page.strokes {
+            annotations.add(anchor, stroke);
+        }
+        for text in page.texts {
+            annotations.add_text(anchor, text);
+        }
+    }
+    annotations.prune();
+    annotations
 }

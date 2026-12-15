@@ -15,6 +15,12 @@ if [ "${2:-}" = "trace" ]; then
   export QT_LOGGING_RULES="rm.framebuffer*.debug=true;rm.renderer.debug=true;rm.renderloop*.debug=true"
 fi
 
+# The tablet's clock runs on UTC; marginalia-device saves the computer's time
+# zone here (e.g. Asia/Kolkata) for the status bar's clock.
+if [ -z "${TZ:-}" ] && [ -s "$DIR/timezone" ]; then
+  export TZ="$(cat "$DIR/timezone")"
+fi
+
 restore_stock() {
   # Never leave the display program holding the screen.
   killall marginalia-display 2>/dev/null

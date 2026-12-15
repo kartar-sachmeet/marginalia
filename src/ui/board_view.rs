@@ -118,6 +118,12 @@ impl BoardView {
         Rect::new(bar.x + TOOLBAR_PADDING + index as f32 * (TOOL + TOOL_GAP), bar.y + TOOLBAR_PADDING, TOOL, TOOL)
     }
 
+    /// The clock and battery go in the free space left of the connection status.
+    /// Level with the toolbar.
+    pub fn status_center() -> Point {
+        Point::new(Self::status_rect().x / 2.0, Self::toolbar().center().y)
+    }
+
     fn status_rect() -> Rect {
         let bar = Self::toolbar();
         Rect::new(bar.x - TOOL_GAP * 2.0 - STATUS_WIDTH, bar.y, STATUS_WIDTH, bar.h)

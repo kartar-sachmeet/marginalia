@@ -6,10 +6,15 @@
 
 pub mod pages;
 
+use crate::geometry::Rect;
 use crate::gfx::image::{luma, GrayImage};
+use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::Pdf;
+use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{PixmapSettings, RenderSettings};
 /// Glyphs and parsed resources kept between renders of the same document.
 /// It borrows the document, so callers keep it beside their `PdfFile`.
@@ -49,28 +54,73 @@ impl PdfFile {
     /// shape. `None` if there is no such page or it could not be drawn.
     pub fn render_to_fit<'a>(&'a self, cache: &RenderCache<'a>, index: usize, max_width: usize, max_height: usize) -> Option<GrayImage> {
         let page = self.pdf.pages().get(index)?;
-        let (width, height) = page.render_dimensions();
-        if width <= 0.0 || height <= 0.0 {
+        let scale = fit_scale(page, max_width, max_height)?;
+        let settings = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE };
+        let pixmap = guarded(index, || hayro::render(page, cache, &InterpreterSettings::default(), &RenderSettings::default(), &settings))?;
+        Some(to_gray(&pixmap))
+    }
+
+    /// Part of page `index`, enlarged. `region` is in screen pixels with the
+    /// page as `render_to_fit` draws it for a `fit` screen, centred on it, and
+    /// the result is `zoom` times its size. Drawn from the PDF itself, so it is
+    /// as sharp as the file allows rather than a blown-up screen image; parts
+    /// of `region` beside the page come out white.
+    pub fn render_region<'a>(&'a self, cache: &RenderCache<'a>, index: usize, fit: (usize, usize), region: Rect, zoom: f32) -> Option<GrayImage> {
+        let page = self.pdf.pages().get(index)?;
+        let fitted = fit_scale(page, fit.0, fit.1)?;
+        let region = region.translate(-centred_origin(page, fitted, fit.0, true), -centred_origin(page, fitted, fit.1, false));
+        let scale = fitted * zoom;
+        let (width, height) = ((region.w * zoom).round() as u16, (region.h * zoom).round() as u16);
+        if width == 0 || height == 0 {
             return None;
         }
-        let scale = (max_width as f32 / width).min(max_height as f32 / height);
-        let settings = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE };
-        // A malformed page must not take the whole app down with it.
-        let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            hayro::render(page, cache, &InterpreterSettings::default(), &RenderSettings::default(), &settings)
-        }));
-        let pixmap = match rendered {
-            Ok(pixmap) => pixmap,
-            Err(_) => {
-                eprintln!("marginalia: the PDF renderer failed on page {}", index + 1);
-                return None;
-            }
-        };
-        let (width, height) = (usize::from(pixmap.width()), usize::from(pixmap.height()));
-        // The background is opaque white, so the premultiplied colour is the colour.
-        let pixels = pixmap.data_as_u8_slice().chunks_exact(RGBA_CHANNELS).map(|rgba| luma(rgba[0], rgba[1], rgba[2])).collect();
-        Some(GrayImage { width, height, pixels })
+        let transform = Affine::translate((-(region.x * zoom) as f64, -(region.y * zoom) as f64))
+            * Affine::scale(scale as f64)
+            * page.initial_transform(true).to_kurbo();
+        let pixmap = guarded(index, || {
+            let mut context = RenderContext::new(width, height);
+            hayro::render_into(page, cache, &InterpreterSettings::default(), &RenderSettings::default(), &mut context, transform);
+            context.flush();
+            let mut pixmap = Pixmap::new(width, height);
+            let settings = RasterizerSettings { target_init: TargetInit::Clear(WHITE), ..Default::default() };
+            context.render_with(&mut pixmap, &mut Resources::default(), settings);
+            pixmap
+        })?;
+        Some(to_gray(&pixmap))
     }
+}
+
+/// Pixels per PDF point that fit the page inside `max_width`×`max_height`.
+fn fit_scale(page: &Page, max_width: usize, max_height: usize) -> Option<f32> {
+    let (width, height) = page.render_dimensions();
+    (width > 0.0 && height > 0.0).then(|| (max_width as f32 / width).min(max_height as f32 / height))
+}
+
+/// Where a page drawn at `scale` starts across (or down) a screen `screen`
+/// pixels wide (or tall), centred; whole pixels, as the page image is placed.
+fn centred_origin(page: &Page, scale: f32, screen: usize, across: bool) -> f32 {
+    let (width, height) = page.render_dimensions();
+    // hayro sizes the pixmap by truncating, so the same here.
+    let drawn = (if across { width } else { height } * scale) as usize;
+    (screen.saturating_sub(drawn) / 2) as f32
+}
+
+/// Runs a render; a malformed page must not take the whole app down with it.
+fn guarded(index: usize, render: impl FnOnce() -> Pixmap) -> Option<Pixmap> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(render)) {
+        Ok(pixmap) => Some(pixmap),
+        Err(_) => {
+            eprintln!("marginalia: the PDF renderer failed on page {}", index + 1);
+            None
+        }
+    }
+}
+
+/// The background is opaque white, so the premultiplied colour is the colour.
+fn to_gray(pixmap: &Pixmap) -> GrayImage {
+    let (width, height) = (usize::from(pixmap.width()), usize::from(pixmap.height()));
+    let pixels = pixmap.data_as_u8_slice().chunks_exact(RGBA_CHANNELS).map(|rgba| luma(rgba[0], rgba[1], rgba[2])).collect();
+    GrayImage { width, height, pixels }
 }
 
 /// The document title of the PDF at `path`, for the library.
@@ -174,6 +224,29 @@ mod tests {
         assert!(dark > 1000, "heading, text and box should leave ink ({dark} dark pixels)");
         assert!(image.pixels.iter().filter(|&&p| p > 250).count() > image.pixels.len() / 2, "mostly white paper");
         assert!(pdf.render_to_fit(&cache, 1, 1404, 1872).is_none(), "no second page");
+    }
+
+    #[test]
+    fn renders_a_region_enlarged_and_matching_the_page() {
+        let path = sample_file("region.pdf", 1);
+        let pdf = PdfFile::open(&path).expect("open");
+        let cache = RenderCache::new();
+        let page = pdf.render_to_fit(&cache, 0, 1404, 1872).expect("page");
+        // The heading's box: 72 pt from the left, near the top, in page pixels.
+        let scale = 1404.0 / 612.0;
+        let region = Rect::new(60.0 * scale, 60.0 * scale, 200.0 * scale, 50.0 * scale);
+        // render_region takes screen pixels, with the page centred on the screen.
+        let origin = (((1404 - page.width) / 2) as f32, ((1872 - page.height) / 2) as f32);
+        let zoomed = pdf.render_region(&cache, 0, (1404, 1872), region.translate(origin.0, origin.1), 3.0).expect("region");
+        assert_eq!((zoomed.width, zoomed.height), ((region.w * 3.0).round() as usize, (region.h * 3.0).round() as usize));
+        let dark_share = |pixels: &[u8]| pixels.iter().filter(|&&p| p < 128).count() as f32 / pixels.len() as f32;
+        let crop: Vec<u8> = (region.y as usize..(region.y + region.h) as usize)
+            .flat_map(|y| page.pixels[y * page.width + region.x as usize..][..region.w as usize].to_vec())
+            .collect();
+        // Same content: about as much of it is ink at either size.
+        let (zoomed_ink, page_ink) = (dark_share(&zoomed.pixels), dark_share(&crop));
+        assert!(page_ink > 0.05, "the region holds the heading ({page_ink})");
+        assert!((zoomed_ink - page_ink).abs() < page_ink * 0.5, "zoomed {zoomed_ink} vs page {page_ink}");
     }
 
     #[test]

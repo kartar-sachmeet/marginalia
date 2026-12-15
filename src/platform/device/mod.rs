@@ -7,6 +7,7 @@
 
 mod display;
 mod evdev;
+mod sleep;
 mod touch;
 
 use super::Platform;
@@ -28,6 +29,8 @@ pub struct Device {
     events: Receiver<RawInput>,
     touch: TouchGestures,
     failed: bool,
+    sleep: sleep::Sleep,
+    pen_presence: Arc<evdev::PenPresence>,
 }
 
 impl Device {
@@ -38,17 +41,24 @@ impl Device {
         let pen = evdev::find_pen().context("no pen digitizer found under /sys/class/input")?;
         evdev::spawn_pen(&pen, sender.clone(), pen_presence.clone()).with_context(|| format!("reading {}", pen.display()))?;
         match evdev::find_touch() {
-            Some(touch) => evdev::spawn_touch(&touch, sender, pen_presence).with_context(|| format!("reading {}", touch.display()))?,
+            Some(touch) => evdev::spawn_touch(&touch, sender.clone(), pen_presence.clone()).with_context(|| format!("reading {}", touch.display()))?,
             None => eprintln!("marginalia: no touchscreen found; continuing with the pen only"),
         }
+        match evdev::find_power_key() {
+            Some(power) => evdev::spawn_power_key(&power, sender.clone()).with_context(|| format!("reading {}", power.display()))?,
+            None => eprintln!("marginalia: no power button found; the lock screen is unavailable"),
+        }
         let display = Display::start(install_dir, SCREEN_WIDTH, SCREEN_HEIGHT)?;
-        Ok(Self { display, events, touch: TouchGestures::default(), failed: false })
+        Ok(Self { display, events, touch: TouchGestures::default(), failed: false, sleep: sleep::Sleep::default(), pen_presence })
     }
 }
 
 impl Platform for Device {
     fn poll(&mut self) -> Vec<InputEvent> {
         let mut out = Vec::new();
+        if self.sleep.woke() {
+            out.push(InputEvent::Woke);
+        }
         for raw in self.events.try_iter() {
             match raw {
                 RawInput::Event(event) => out.push(event),
@@ -66,10 +76,14 @@ impl Platform for Device {
     }
 
     fn settle(&mut self, canvas: &Canvas) {
-        if let Err(error) = self.display.settle(canvas) {
+        if let Err(error) = self.display.settle(canvas, self.pen_presence.is_near()) {
             eprintln!("marginalia: display failed: {error}");
             self.failed = true;
         }
+    }
+
+    fn sleep(&mut self) {
+        self.sleep.start();
     }
 
     fn is_running(&mut self) -> bool {

@@ -15,16 +15,28 @@ Ebooks chip beside the folder chips, and notebooks straight below as covers), an
 - **Web articles.** `tools/marginalia-send <url>` cleans up a web page on the computer (Readability,
   as in Firefox's reader view), keeps its photos, charts (inline SVG charts too), diagrams and
   tables, and sends it to the tablet as an EPUB in the "Web articles" folder. See below.
-- **PDFs.** PDFs open as pages you write on, like a notebook's: every pen, both erasers,
-  the lasso, undo and Ask AI (which sees the PDF page and your ink). Pages render in the
-  background, the next one ahead of time; the card shows the first page and how far you've
-  read. Your ink is kept beside the PDF, which is never modified.
+- **PDFs.** PDFs open in the reader, like ebooks: notes written straight on the page, the
+  page corners, the lasso and the AI helper (which sees the PDF page and your ink), and the
+  magnifier. Pages render in the background, the next one ahead of time; the card shows the
+  first page and how far you've read. Your notes are kept beside the PDF, which is never modified.
+- **Pinch to zoom on PDFs.** Spread two fingers to zoom in (up to 400%), close them to zoom
+  out; nearly the whole page snaps back to it. While the fingers move only a small zoom badge
+  changes (redrawing the page each time would flash the e-ink); the page is drawn sharp from
+  the PDF once they lift. Zoomed in, drag one finger to move around the page; page turns keep
+  the zoom and column, starting at the top of the next page or the bottom of the previous one.
+  Notes and the eraser work at any zoom. The lasso and the magnifier go back to the whole page.
+  In the emulator, Ctrl + scroll wheel pinches at the pointer.
+- **Magnifier.** The magnifying glass right of the AI button docks a pane at the bottom, the
+  size of the AI panel, and draws the page smaller above it so nothing is covered. Hover the
+  pen over the page and the pane shows that part at twice the page's full size; for PDFs it is
+  drawn again from the file, so small print comes out sharp. You can keep writing on the
+  smaller page; notes land where they would on the full-size one.
 - **Pictures in books.** The reader shows images in EPUBs, scaled to the text column and never
   split across pages; tables read row by row and code keeps its line breaks.
 - **Book covers** on library cards, decoded in the background and cached at card size, with
   the page you're on ("Page 7 of 56") and a progress bar. The sort button in the top bar
   cycles Recent (last read or edited) → Title → Added; the choice is remembered.
-- **AI helper in books.** Beside the page number: the lasso and the AI button. Tap the lasso,
+- **AI helper in books and PDFs.** Beside the page number: the lasso and the AI button. Tap the lasso,
   circle a problem or passage, write what you want right there on the page, and tap the small
   "To AI" flag by the loop (✕ cancels). Double-tap the lasso to collect several parts first,
   from any pages: turn pages as usual, or tap Page in the bar and type a page number; then
@@ -32,6 +44,18 @@ Ebooks chip beside the folder chips, and notebooks straight below as covers), an
   erasable) and works the answer out on a scrollable sheet in the panel: steps, diagrams and
   graphs, one answer under the other, so follow-ups build on it. Drag the sheet with a finger,
   or use its floating buttons (up, down, taller/shorter, clear); write on it with the pen too.
+- **Clock and battery** at the top of every screen (top left on a shared board): the battery
+  as five bars, rounded up, with a bolt while the cable is in. Only that small spot redraws
+  when the minute changes. The tablet's own clock runs on UTC, so `tools/marginalia-device`
+  saves this computer's time zone on the tablet when it deploys or starts (override with
+  `RM_TZ=Asia/Kolkata`), and every launch uses it.
+- **Lock screen.** The power button saves what's open, shows a work of Shiva or Shakti art (21
+  pieces, from the Pashupati seal and the Gudimallam linga through Chola bronzes, Kalighat
+  paintings and Raja Ravi Varma to Adiyogi)
+  with its title, artist and date, and puts the tablet to sleep three seconds later. Press it
+  again to wake. The art is public domain or freely licensed, from Wikimedia Commons;
+  `tools/fetch-lockscreen-art` downloads anything added to `assets/lockscreen/art.json`, checks
+  its licence, and makes the grayscale copy. Deploying copies the art only when it changed.
 - **Quick page turns.** Book pages are copied to the screen without resampling and shown
   with the e-ink plugin's document mode; the log records how long each turn took.
 - **Pen next-page corner.** Tap the folded corner at the bottom right with the pen to turn the
@@ -69,7 +93,8 @@ cargo run --release -- --import ~/Papers/some-paper.pdf
 ```
 
 Mouse = pen tip, right mouse = eraser end, Shift/Ctrl = heavy/light pressure,
-scroll wheel or arrow keys = turn page, Esc = back, M = quick menu.
+scroll wheel or arrow keys = turn page, Esc = back, M = quick menu, P = power button
+(lock screen).
 
 Data lives in `~/.local/share/marginalia` (override with `MARGINALIA_HOME`). Drop `.epub`
 and `.pdf` files into its `books/` folder and they appear under **Ebooks**. EPUBs and PDFs
@@ -79,8 +104,8 @@ Check the UI without a window:
 
 ```sh
 cargo run --release -- --screenshot reader-settings /tmp/shot.png
-# scenes: library notebook lasso ai-panel ai-note reader reader-settings contents reader-notes tablet tablet-connected
-#         pdf library-pdf, or pdf:<file.pdf>[:<page>] to open any PDF at a page
+# scenes: library notebook lasso ai-panel ai-note reader reader-settings contents reader-notes reader-magnifier
+#         tablet tablet-connected pdf pdf-magnifier pdf-zoom pdf-pinching library-pdf, or pdf:<file.pdf>[:<page>] to open any PDF at a page
 ```
 
 ## AI setup
@@ -216,12 +241,16 @@ tablet), `RM_MONITOR`. Other remouse flags go in `REMOUSE_ARGS`, e.g. `REMOUSE_A
 | Notebooks: pens, pressure, erasers, lasso, undo, templates, page corner | done |
 | EPUB reader: phased reflow, linked contents, pen notes on pages, settings | done |
 | Stock library: EPUBs and PDFs from the reMarkable app appear under a "reMarkable" folder | done |
-| PDFs: pages to write on, background rendering with prefetch, covers, progress | done; first on-device trial next |
+| PDFs in the reader: notes, lasso, AI, background rendering with prefetch, covers, progress | done; pages render in 0.15–0.7 s on the tablet |
+| Magnifier pane (sharp PDF enlargements, pen hover) | works, but **too slow on the tablet**; must become instant, see `docs/known-issues.md` |
 | AI panel, AI notes, AI drawing; Claude / Gemini / ChatGPT / OpenRouter | done; needs a key to exercise |
 | On-device backend (Qt epaper plugin, evdev pen/touch, Pen-mode ink, quick menu) | running on 3.29.1; being tuned |
-| Tablet mode + host script | remouse verified against the tablet; first on-device trial next |
+| Tablet mode + host script | working on the tablet |
 | Web articles: clipper, send script, pictures in the reader | done; first on-device trial next |
-| PDF zoom and margin cropping, PDF table of contents | next |
+| Pinch to zoom on PDFs | done; first on-device trial next |
+| Lock screen with Shiva and Shakti art, sleep and wake on the power button, auto-lock after 20 min | sleep and wake work on the tablet |
+| PDF margin cropping, PDF table of contents, sharp magnifier for ebooks | next |
+| Agent inbox: read, annotate and answer coding agents on both PCs (`docs/agent-inbox.md`) | planned, next |
 | Handwriting-to-text, renaming via handwriting | later |
 
 Timings on a laptop (release build, 1,240-page book, after a font size change):

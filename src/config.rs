@@ -47,6 +47,17 @@ fn home_dir() -> PathBuf {
     std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/home/root"))
 }
 
+const LOCK_SCREEN_DIR: &str = "lockscreen";
+
+/// The lock screen's artworks: beside the binary on the tablet (copied there by
+/// `tools/marginalia-device deploy`), otherwise the repository's `assets/lockscreen`.
+pub fn lock_screen_art_dir() -> PathBuf {
+    let beside_binary = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(LOCK_SCREEN_DIR)));
+    beside_binary
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join(LOCK_SCREEN_DIR))
+}
+
 /// The parsed `~/.config/marginalia/config.json`, if present. AI keys and the
 /// provider choice live here (see `ai::provider`).
 pub fn config_json() -> Option<serde_json::Value> {

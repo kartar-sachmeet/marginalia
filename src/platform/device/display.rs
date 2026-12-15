@@ -12,6 +12,8 @@
 //!
 //! Only pixels that actually differ from what is already on the panel are sent:
 //! a redraw that changes one button refreshes one button, not the whole screen.
+//! Changes far apart (the clock at the top, a button at the bottom) go as
+//! separate updates, so the unchanged screen between them is left alone.
 //!
 //! Pen speed: the e-ink plugin only uses its fast monochrome waveform when the
 //! changed area is pure black and white. So ink is first shown dithered to black
@@ -44,13 +46,18 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// which is built for rapid overlapping updates.
 const DEFAULT_INK_BATCH: Duration = Duration::from_millis(0);
 const INK_BATCH_ENV: &str = "MARGINALIA_INK_BATCH_MS";
-/// How long the pen must pause before quick ink is repainted in true gray.
+/// How long after the pen leaves the screen quick ink is repainted in true gray.
 const INK_SETTLE_DELAY: Duration = Duration::from_millis(400);
+/// With the pen still hovering the writer is between words, and a gray repaint
+/// now would hold up the next stroke; wait this long before repainting anyway.
+const INK_SETTLE_WHILE_HOVERING: Duration = Duration::from_millis(2500);
 /// 4×4 ordered-dither thresholds (Bayer matrix scaled to 0..=255).
 const DITHER_THRESHOLDS: [[u8; 4]; 4] = [[8, 136, 40, 168], [200, 72, 232, 104], [56, 184, 24, 152], [248, 120, 216, 88]];
 const BLACK: u8 = 0;
 const WHITE: u8 = 255;
 const SHUTDOWN_POLL: Duration = Duration::from_millis(50);
+/// Changed rows further apart than this are refreshed as separate updates.
+const BAND_GAP_ROWS: usize = 32;
 
 pub struct Display {
     frame: File,
@@ -80,6 +87,19 @@ type PixelBounds = (usize, usize, usize, usize);
 
 fn union(pending: Option<Rect>, region: Rect) -> Rect {
     pending.map_or(region, |pending| pending.union(&region))
+}
+
+fn to_rect((left, top, right, bottom): PixelBounds) -> Rect {
+    Rect::new(left as f32, top as f32, (right - left) as f32, (bottom - top) as f32)
+}
+
+/// Grows the last band by a changed row next to it, or starts a new band when
+/// the row is further than BAND_GAP_ROWS below. Rows arrive top to bottom.
+fn add_to_bands(bands: &mut Vec<PixelBounds>, row: PixelBounds) {
+    match bands.last_mut() {
+        Some(band) if row.1 - band.3 < BAND_GAP_ROWS => *band = (band.0.min(row.0), band.1, band.2.max(row.2), row.3),
+        _ => bands.push(row),
+    }
 }
 
 /// Black or white for a gray pixel at (x, y), so that areas average to the gray.
@@ -144,7 +164,7 @@ impl Display {
             self.unsettled_ink = Some(union(self.unsettled_ink, region));
             self.last_ink = Instant::now();
         }
-        let mut changed: Option<PixelBounds> = None;
+        let mut bands: Vec<PixelBounds> = Vec::new();
         for y in top..bottom {
             self.fill_row(canvas, y, left, right, quick);
             let row_start = y * self.width + left;
@@ -153,17 +173,19 @@ impl Display {
             let last = self.row.iter().zip(shown.iter()).rposition(|(new, old)| new != old).expect("a difference exists");
             shown[first..=last].copy_from_slice(&self.row[first..=last]);
             self.frame.write_all_at(&self.row[first..=last], (row_start + first) as u64)?;
-            let row_change = (left + first, y, left + last + 1, y + 1);
-            changed = Some(changed.map_or(row_change, |c| (c.0.min(row_change.0), c.1, c.2.max(row_change.2), row_change.3)));
+            add_to_bands(&mut bands, (left + first, y, left + last + 1, y + 1));
         }
-        let Some((left, top, right, bottom)) = changed else { return Ok(()) };
-        let region = Rect::new(left as f32, top as f32, (right - left) as f32, (bottom - top) as f32);
         if quick {
-            self.unsent_ink = Some(union(self.unsent_ink, region));
+            for band in bands {
+                self.unsent_ink = Some(union(self.unsent_ink, to_rect(band)));
+            }
             return self.flush_ink(false);
         }
         let mode = if refresh == Refresh::Page { "page" } else { "ui" };
-        self.send_update(left, top, right, bottom, mode)
+        for (left, top, right, bottom) in bands {
+            self.send_update(left, top, right, bottom, mode)?;
+        }
+        Ok(())
     }
 
     /// Announces batched ink to the panel once the batch interval has passed.
@@ -199,10 +221,12 @@ impl Display {
         }
     }
 
-    /// Once the pen has paused, repaints quick ink in true gray.
-    pub fn settle(&mut self, canvas: &Canvas) -> std::io::Result<()> {
+    /// Once the writer has stopped, repaints quick ink in true gray. `pen_near`:
+    /// the pen is still in hover range, so more strokes are probably coming.
+    pub fn settle(&mut self, canvas: &Canvas, pen_near: bool) -> std::io::Result<()> {
         self.flush_ink(false)?;
-        if self.last_ink.elapsed() < INK_SETTLE_DELAY {
+        let wait = if pen_near { INK_SETTLE_WHILE_HOVERING } else { INK_SETTLE_DELAY };
+        if self.last_ink.elapsed() < wait {
             return Ok(());
         }
         self.flush_ink(true)?;
@@ -241,6 +265,17 @@ impl Drop for Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_far_apart_become_separate_bands() {
+        let mut bands = Vec::new();
+        for y in 0..40 {
+            add_to_bands(&mut bands, (600, y, 800, y + 1));
+        }
+        add_to_bands(&mut bands, (1000, 40 + BAND_GAP_ROWS - 1, 1100, 40 + BAND_GAP_ROWS));
+        add_to_bands(&mut bands, (100, 1800, 200, 1801));
+        assert_eq!(bands, vec![(600, 0, 1100, 40 + BAND_GAP_ROWS), (100, 1800, 200, 1801)]);
+    }
 
     #[test]
     fn dither_keeps_black_and_white_and_averages_grays() {

@@ -10,6 +10,7 @@
 #   marginalia-device push-config   copy ~/.config/marginalia/config.json (AI keys) to the tablet
 #
 #   RM_HOST  tablet address (default 10.11.99.1)
+#   RM_TZ    time zone for the clock, e.g. Asia/Kolkata (default: this computer's)
 set -euo pipefail
 
 readonly ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,6 +22,11 @@ readonly FILES=(marginalia marginalia-display run-on-tablet.sh)
 # The same file the emulator reads; it holds API keys, so it stays private on both ends.
 readonly LOCAL_CONFIG="$HOME/.config/marginalia/config.json"
 readonly TABLET_CONFIG_DIR=/home/root/.config/marginalia
+readonly TIME_ZONE_FILE=timezone
+# The lock screen's artworks (tools/fetch-lockscreen-art); copied only when they change.
+readonly ART_DIR="$ROOT/assets/lockscreen"
+readonly TABLET_ART_DIR=lockscreen
+readonly ART_STAMP=.stamp
 
 tablet() { ssh "${SSH_OPTS[@]}" "root@$RM_HOST" "$@"; }
 
@@ -40,6 +46,26 @@ cmd_deploy() {
     scp -q -O "${SSH_OPTS[@]}" "$(source_of "$file")" "root@$RM_HOST:$INSTALL_DIR/.$file.new"
   done
   tablet "cd $INSTALL_DIR && for f in ${FILES[*]}; do chmod +x .\$f.new && mv .\$f.new \$f; done && ls -la"
+  push_lock_screen_art
+  push_time_zone >/dev/null
+}
+
+# A fingerprint of every artwork and the list, to skip the copy when nothing changed.
+art_stamp() {
+  (cd "$ART_DIR" && find . -type f ! -name "$ART_STAMP" -print0 | sort -z | xargs -0 sha1sum | sha1sum | cut -d' ' -f1)
+}
+
+push_lock_screen_art() {
+  local stamp
+  stamp="$(art_stamp)"
+  if [ "$(tablet "cat $INSTALL_DIR/$TABLET_ART_DIR/$ART_STAMP 2>/dev/null" || true)" = "$stamp" ]; then
+    return
+  fi
+  echo "copying the lock screen art ($(du -sh "$ART_DIR" | cut -f1))"
+  # Unpack beside the old copy and swap, so a dropped connection never leaves half the art.
+  tar -C "$ART_DIR" -cf - --exclude="$ART_STAMP" . | tablet "rm -rf $INSTALL_DIR/.$TABLET_ART_DIR.new && mkdir $INSTALL_DIR/.$TABLET_ART_DIR.new &&
+    tar -C $INSTALL_DIR/.$TABLET_ART_DIR.new -xf - && echo $stamp > $INSTALL_DIR/.$TABLET_ART_DIR.new/$ART_STAMP &&
+    rm -rf $INSTALL_DIR/$TABLET_ART_DIR && mv $INSTALL_DIR/.$TABLET_ART_DIR.new $INSTALL_DIR/$TABLET_ART_DIR"
 }
 
 # Seconds to wait for a previous run to hand the screen back to the stock UI.
@@ -53,12 +79,34 @@ stop_previous_run() {
     exit 1" || echo "warning: the previous run did not finish within ${STOP_WAIT_SECONDS}s" >&2
 }
 
+# The tablet's system clock runs on UTC and its settings have no time zone, so
+# the clock in Marginalia's status bar borrows this computer's zone. It is kept
+# in a file next to the app, which run-on-tablet.sh reads, so every launch uses it.
+local_time_zone() {
+  local zone="${RM_TZ:-}"
+  [[ -n "$zone" ]] || zone="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+  [[ -n "$zone" ]] || zone="$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||' || true)"
+  # Only zone names reach the remote shell.
+  [[ "$zone" =~ ^[A-Za-z0-9_+/-]+$ ]] && echo "$zone"
+}
+
+push_time_zone() {
+  local zone
+  zone="$(local_time_zone || true)"
+  [[ -n "$zone" ]] || return 0
+  # The tablet's zoneinfo lacks some zones; UTC is better than a name it can't read.
+  tablet "[ -f /usr/share/zoneinfo/$zone ] && echo $zone > $INSTALL_DIR/$TIME_ZONE_FILE" ||
+    echo "warning: the tablet has no zone data for $zone; its clock stays on UTC" >&2
+  echo "$zone"
+}
+
 cmd_start() {
-  local limit="${1:-0}" trace="${2:-}"
+  local limit="${1:-0}" trace="${2:-}" zone
+  zone="$(push_time_zone)"
   stop_previous_run
   # setsid + nohup: keeps running (and restores the stock UI) even if SSH drops.
   tablet "setsid nohup $INSTALL_DIR/run-on-tablet.sh $limit $trace >/dev/null 2>&1 < /dev/null &"
-  echo "started on $RM_HOST (time limit: ${limit}s, 0 = none); swipe down with three fingers and tap Exit to leave"
+  echo "started on $RM_HOST (time zone ${zone:-UTC}; time limit: ${limit}s, 0 = none); swipe down with three fingers and tap Exit to leave"
 }
 
 cmd_stop() { tablet "killall marginalia 2>/dev/null; true"; }

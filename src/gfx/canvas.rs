@@ -150,6 +150,11 @@ impl Canvas {
         });
     }
 
+    /// Whether anything changed since the last `take_dirty`.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.is_some()
+    }
+
     /// Returns and clears the region changed since the last call.
     pub fn take_dirty(&mut self) -> Option<Rect> {
         self.dirty.take()

@@ -2,6 +2,8 @@
 //! fresh library in a temporary directory, drives the real app with synthetic
 //! pen input, and saves the final frame as a PNG.
 
+use anyhow::Context;
+use crate::device_status::{Battery, DeviceStatus};
 use crate::geometry::Point;
 use crate::ink::{Author, InkTool, Stroke};
 use crate::input::{InputEvent, Key, PenEnd, Phase};
@@ -14,6 +16,10 @@ use std::time::{Duration, Instant};
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
+    // `lock` shows the lock screen's first artwork; `lock:<n>` the nth, `lock:all` every one.
+    if let Some(which) = scene.strip_prefix("lock").map(|rest| rest.trim_start_matches(':')) {
+        return render_lock_screen(which, out);
+    }
     let home = std::env::temp_dir().join(format!("marginalia-scene-{scene}-{}-{}", std::process::id(), crate::library::model::now_seconds()));
     std::fs::create_dir_all(home.join("books"))?;
     write_sample_epub(&home.join("books/the-quiet-archive.epub"))?;
@@ -25,10 +31,12 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(&articles)?;
         std::fs::copy(epub, articles.join(epub.file_name().unwrap_or_default()))?;
     }
-    // `pdf` writes on a sample PDF; `pdf:<file.pdf>[:<page>]` opens any PDF at a page.
+    // `pdf` writes on a sample PDF, `pdf-magnifier` then hovers the magnifier
+    // over it, `pdf-zoom` pinches it to 250% (`pdf-pinching` stops with the
+    // fingers still down); `pdf:<file.pdf>[:<page>]` opens any PDF at a page.
     let pdf = match scene.strip_prefix("pdf:") {
         Some(spec) => Some(parse_article_scene(spec)?),
-        None if matches!(scene, "pdf" | "library-pdf") => Some((PathBuf::new(), SAMPLE_PDF_PAGE)),
+        None if matches!(scene, "pdf" | "pdf-magnifier" | "pdf-zoom" | "pdf-pinching" | "library-pdf") => Some((PathBuf::new(), SAMPLE_PDF_PAGE)),
         None => None,
     };
     if let Some((file, _)) = &pdf {
@@ -44,6 +52,7 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
         ctx.library.documents.iter().find(|d| matches!(&d.kind, DocumentKind::Ebook { file } if file.starts_with(home.join("books/articles")))).map(|d| d.id.clone())
     });
     let mut app = App::new(ctx);
+    app.freeze_status(SCENE_STATUS);
     settle(&mut app);
     if let (Some((_, page)), Some(id), false) = (&pdf, pdf_id, scene == "library-pdf") {
         app.open_document(id);
@@ -52,7 +61,7 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
             app.handle(InputEvent::Key(Key::Right));
             settle_pdf(&mut app);
         }
-        if scene == "pdf" {
+        if matches!(scene, "pdf" | "pdf-magnifier" | "pdf-zoom" | "pdf-pinching") {
             // A margin note beside the text, and a circle around the heading.
             for (i, width) in [300.0, 220.0].iter().enumerate() {
                 stroke(&mut app, &scribble(980.0, 820.0 + i as f32 * 70.0, *width), PenEnd::Tip);
@@ -64,6 +73,24 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
                 })
                 .collect();
             stroke(&mut app, &circle, PenEnd::Tip);
+        }
+        if scene == "pdf-magnifier" {
+            tap(&mut app, MAGNIFIER_BUTTON.0, MAGNIFIER_BUTTON.1);
+            settle(&mut app);
+            // Over the line of text under the circled heading, on the page drawn
+            // smaller above the pane; the sharp view lands a moment later.
+            app.handle(InputEvent::Hover { pos: Some(Point::new(477.0, 217.0)) });
+            settle_pdf(&mut app);
+        }
+        if matches!(scene, "pdf-zoom" | "pdf-pinching") {
+            // Two fingers spreading around the circled heading.
+            let heading = Point::new(400.0, 260.0);
+            app.handle(InputEvent::Pinch { phase: Phase::Down, center: heading, scale: 1.0 });
+            app.handle(InputEvent::Pinch { phase: Phase::Move, center: heading, scale: 1.8 });
+            if scene == "pdf-zoom" {
+                app.handle(InputEvent::Pinch { phase: Phase::Up, center: heading, scale: 2.5 });
+                settle_pdf(&mut app);
+            }
         }
         settle(&mut app);
         app.canvas().save_png(out)?;
@@ -92,6 +119,9 @@ const SAMPLE_PDF_PAGE: usize = 2;
 const SAMPLE_PDF_PAGES: usize = 5;
 
 /// Puts `file` (or, if empty, a sample paper) into the books folder.
+/// Screenshots must not change with the time of day or the laptop's battery.
+const SCENE_STATUS: DeviceStatus = DeviceStatus { hour: 10, minute: 34, battery: Some(Battery { percent: 82, charging: false }) };
+
 fn add_pdf(books: &Path, file: &Path) -> anyhow::Result<()> {
     if file.as_os_str().is_empty() {
         std::fs::write(books.join("sample-paper.pdf"), crate::pdf::sample::document("A Sample Paper", SAMPLE_PDF_PAGES))?;
@@ -115,6 +145,28 @@ const GARDEN_PLAN_CARD: usize = 0;
 /// The reader's footer: the lasso and the page number.
 const LASSO_BUTTON: (f32, f32) = (440.0, 1832.0);
 const PAGE_NUMBER: (f32, f32) = (702.0, 1832.0);
+/// Right of the AI button.
+const MAGNIFIER_BUTTON: (f32, f32) = (1048.0, 1832.0);
+/// Renders lock screens; `which` is empty (the first), a number, or `all`
+/// (written as `<out>-01.png`, `<out>-02.png`, …).
+fn render_lock_screen(which: &str, out: &Path) -> anyhow::Result<()> {
+    let screen = crate::ui::lock_screen::LockScreen::load(&crate::config::lock_screen_art_dir());
+    let mut text = crate::gfx::TextRenderer::new(crate::gfx::Fonts::load());
+    let mut canvas = crate::gfx::Canvas::new(crate::config::SCREEN_WIDTH, crate::config::SCREEN_HEIGHT);
+    let mut draw = |index: usize, path: &Path| -> anyhow::Result<()> {
+        screen.draw_artwork(&mut canvas, &mut text, Some(index));
+        canvas.save_png(path)
+    };
+    match which {
+        "all" => (0..screen.artwork_count()).try_for_each(|index| {
+            let stem = out.with_extension("");
+            draw(index, &PathBuf::from(format!("{}-{:02}.png", stem.display(), index + 1)))
+        }),
+        "" => draw(0, out),
+        number => draw(number.parse::<usize>().context("lock:<n> wants a number")?.saturating_sub(1), out),
+    }
+}
+
 /// Drawer rows: Ebooks, and Tablet mode below the divider.
 const EBOOKS_ITEM: usize = 3;
 const TABLET_MODE_ITEM: usize = 7;
@@ -159,12 +211,17 @@ fn play(scene: &str, app: &mut App) -> anyhow::Result<()> {
             }
         }
         "ai-note" => open_card(app, HOME_GRID_TOP, GARDEN_PLAN_CARD),
-        "reader" | "reader-settings" | "contents" | "reader-notes" => {
+        "reader" | "reader-settings" | "contents" | "reader-notes" | "reader-magnifier" => {
             open_drawer_item(app, EBOOKS_ITEM);
             open_card(app, COLLECTION_GRID_TOP, 0);
             for _ in 0..3 {
                 app.handle(InputEvent::Key(Key::Right));
                 settle(app);
+            }
+            if scene == "reader-magnifier" {
+                tap(app, MAGNIFIER_BUTTON.0, MAGNIFIER_BUTTON.1);
+                app.handle(InputEvent::Hover { pos: Some(Point::new(500.0, 900.0)) });
+                return Ok(());
             }
             if scene == "reader-notes" {
                 // A margin note: three scribbled lines in the right margin area.

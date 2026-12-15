@@ -20,6 +20,8 @@ pub enum Icon {
     Highlighter,
     Eraser,
     Lasso,
+    /// A magnifying glass: the magnifier that follows the pen.
+    Magnifier,
     Undo,
     Redo,
     Sparkle,
@@ -91,6 +93,16 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, color: Gray) {
                 .collect();
             canvas.dashed_polyline(&loop_points, color, ICON_LINE_WIDTH, true);
             line(canvas, &[(0.3, 0.6), (0.25, 0.85)]);
+        }
+        Icon::Magnifier => {
+            let lens: Vec<(f32, f32)> = (0..=24)
+                .map(|i| {
+                    let t = i as f32 / 24.0 * std::f32::consts::TAU;
+                    (0.42 + 0.27 * t.cos(), 0.42 + 0.27 * t.sin())
+                })
+                .collect();
+            line(canvas, &lens);
+            line(canvas, &[(0.62, 0.62), (0.88, 0.88)]);
         }
         Icon::Undo => {
             line(canvas, &[(0.35, 0.2), (0.15, 0.4), (0.35, 0.6)]);

@@ -31,6 +31,9 @@ const ABS_MT_TRACKING_ID: u16 = 0x39;
 const BTN_TOOL_PEN: u16 = 0x140;
 const BTN_TOOL_RUBBER: u16 = 0x141;
 const BTN_TOUCH: u16 = 0x14a;
+const KEY_POWER: u16 = 116;
+/// Key event values: 0 release, 1 press, 2 auto-repeat.
+const KEY_PRESS: i32 = 1;
 
 /// `struct input_event`: two native longs of timestamp, then type, code, value.
 const EVENT_SIZE: usize = 2 * std::mem::size_of::<std::ffi::c_long>() + 8;
@@ -39,6 +42,8 @@ const TIMESTAMP_SIZE: usize = EVENT_SIZE - 8;
 const SYSFS_INPUT: &str = "/sys/class/input";
 const PEN_NAME_HINTS: [&str; 2] = ["wacom", "digitizer"];
 const TOUCH_NAME_HINTS: [&str; 2] = ["pt_mt", "touch"];
+/// The rM2's power button is the i.MX7 `snvs-powerkey`.
+const POWER_KEY_NAME_HINTS: [&str; 1] = ["powerkey"];
 
 struct RawEvent {
     kind: u16,
@@ -120,6 +125,10 @@ pub fn find_touch() -> Option<PathBuf> {
     find_device(&TOUCH_NAME_HINTS)
 }
 
+pub fn find_power_key() -> Option<PathBuf> {
+    find_device(&POWER_KEY_NAME_HINTS)
+}
+
 /// How the digitizer's axes sit relative to the portrait screen. The rM2's Wacom
 /// panel is mounted rotated: its X axis runs down the screen and its Y axis across.
 #[derive(Debug, Clone, Copy)]
@@ -148,11 +157,13 @@ pub struct PenDecoder {
     touching: bool,
     was_touching: bool,
     last_sent: Option<Point>,
+    /// Where the hovering tip was last reported, while it hovers.
+    last_hover: Option<Point>,
 }
 
 impl PenDecoder {
     pub fn new(geometry: PenGeometry) -> Self {
-        Self { geometry, raw: (0, 0), raw_pressure: 0, rubber: false, in_range: false, touching: false, was_touching: false, last_sent: None }
+        Self { geometry, raw: (0, 0), raw_pressure: 0, rubber: false, in_range: false, touching: false, was_touching: false, last_sent: None, last_hover: None }
     }
 
     /// Whether the pen is hovering or touching; touch input is ignored meanwhile.
@@ -184,12 +195,23 @@ impl PenDecoder {
             (true, true) if self.last_sent == Some(pos) => return None,
             (true, true) => Phase::Move,
             (true, false) => Phase::Up,
-            (false, false) => return None,
+            (false, false) => return self.hover(pos),
         };
+        self.last_hover = None;
         self.was_touching = self.touching;
         self.last_sent = self.touching.then_some(pos);
         let end = if self.rubber { PenEnd::Eraser } else { PenEnd::Tip };
         Some(InputEvent::Pen { phase, pos, pressure: self.geometry.pressure.normalize(self.raw_pressure), end })
+    }
+
+    /// The tip moving above the screen, or leaving it. The eraser end never hovers.
+    fn hover(&mut self, pos: Point) -> Option<InputEvent> {
+        let hovering = (self.in_range && !self.rubber).then_some(pos);
+        if hovering == self.last_hover {
+            return None;
+        }
+        self.last_hover = hovering;
+        Some(InputEvent::Hover { pos: hovering })
     }
 }
 
@@ -238,6 +260,11 @@ impl PenPresence {
         }
     }
 
+    /// True while the pen is in hover range of the screen.
+    pub fn is_near(&self) -> bool {
+        self.near.load(Ordering::Relaxed)
+    }
+
     /// True while the pen is near or has only just left: any touch then is the
     /// hand holding the pen, not a deliberate finger.
     fn writing_hand_likely(&self) -> bool {
@@ -254,6 +281,11 @@ impl PenPresence {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Contact {
     Down { slot: i32, pos: Point },
+    /// A finger already down has moved.
+    Move { slot: i32, pos: Point },
+    /// Every finger that moved in this report has been sent: gestures that
+    /// compare fingers (pinches) look now, never at half-updated positions.
+    MovesDone,
     Up { slot: i32, pos: Point },
     /// A contact already reported as Down is the writing hand after all.
     Cancel { slot: i32 },
@@ -269,6 +301,8 @@ pub enum RawInput {
 #[derive(Debug, Default, Clone, Copy)]
 struct Slot {
     raw: (i32, i32),
+    /// Where the last report put the finger, to send moves only when it moves.
+    reported: (i32, i32),
     tracking: bool,
     was_tracking: bool,
     /// The writing hand, not a finger: reports nothing more.
@@ -306,6 +340,7 @@ impl TouchDecoder {
     }
 
     fn frame(&mut self, writing_hand_likely: bool, out: &mut Vec<Contact>) {
+        let reported_before = out.len();
         for (&id, slot) in self.slots.iter_mut() {
             let pos = self.geometry.to_screen(slot.raw.0, slot.raw.1);
             match (slot.was_tracking, slot.tracking) {
@@ -320,6 +355,7 @@ impl TouchDecoder {
                     slot.palm = true;
                     out.push(Contact::Cancel { slot: id });
                 }
+                (true, true) if !slot.palm && slot.raw != slot.reported => out.push(Contact::Move { slot: id, pos }),
                 (true, false) => {
                     eprintln!("marginalia: touch size {} ({})", slot.largest_size, if slot.palm { "palm" } else { "finger" });
                     if !slot.palm {
@@ -329,6 +365,10 @@ impl TouchDecoder {
                 _ => {}
             }
             slot.was_tracking = slot.tracking;
+            slot.reported = slot.raw;
+        }
+        if out[reported_before..].iter().any(|contact| matches!(contact, Contact::Move { .. })) {
+            out.push(Contact::MovesDone);
         }
     }
 }
@@ -373,6 +413,20 @@ pub fn spawn_touch(path: &Path, events: Sender<RawInput>, pen: Arc<PenPresence>)
     Ok(())
 }
 
+/// Starts the power button reader thread. systemd-logind is set to ignore the
+/// button on the rM2, so Marginalia is the only one acting on it.
+pub fn spawn_power_key(path: &Path, events: Sender<RawInput>) -> anyhow::Result<()> {
+    let file = File::open(path)?;
+    eprintln!("marginalia: power button {}", path.display());
+    std::thread::Builder::new().name("power".into()).spawn(move || {
+        read_events(file, |raw| {
+            let pressed = raw.kind == EV_KEY && raw.code == KEY_POWER && raw.value == KEY_PRESS;
+            !pressed || events.send(RawInput::Event(InputEvent::PowerButton)).is_ok()
+        })
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,13 +449,24 @@ mod tests {
     #[test]
     fn pen_frames_become_down_move_up_in_screen_space() {
         let mut decoder = PenDecoder::new(PenGeometry { across: RANGE, down: RANGE, pressure: RANGE });
-        assert_eq!(pen_frame(&mut decoder, 500, 500, false), None, "hovering is not drawing");
+        assert!(matches!(pen_frame(&mut decoder, 500, 500, false), Some(InputEvent::Hover { pos: Some(_) })), "hovering is not drawing");
         let Some(InputEvent::Pen { phase: Phase::Down, pos, pressure, end: PenEnd::Tip }) = pen_frame(&mut decoder, 1000, 0, true) else { panic!() };
         assert_eq!((pos.x, pos.y), (0.0, 0.0), "raw X runs up the screen, raw Y across");
         assert!((pressure - 0.5).abs() < 1e-6);
         assert!(matches!(pen_frame(&mut decoder, 0, 1000, true), Some(InputEvent::Pen { phase: Phase::Move, .. })));
         assert_eq!(pen_frame(&mut decoder, 0, 1000, true), None, "unchanged position is not resent");
         assert!(matches!(pen_frame(&mut decoder, 0, 1000, false), Some(InputEvent::Pen { phase: Phase::Up, .. })));
+    }
+
+    #[test]
+    fn hovering_reports_moves_and_leaving() {
+        let mut decoder = PenDecoder::new(PenGeometry { across: RANGE, down: RANGE, pressure: RANGE });
+        assert!(matches!(pen_frame(&mut decoder, 500, 500, false), Some(InputEvent::Hover { pos: Some(_) })));
+        assert_eq!(pen_frame(&mut decoder, 500, 500, false), None, "unchanged hover is not resent");
+        assert!(matches!(pen_frame(&mut decoder, 600, 500, false), Some(InputEvent::Hover { pos: Some(_) })));
+        decoder.feed(&raw(EV_KEY, BTN_TOOL_PEN, 0));
+        assert_eq!(decoder.feed(&raw(EV_SYN, SYN_REPORT, 0)), Some(InputEvent::Hover { pos: None }), "out of range");
+        assert_eq!(decoder.feed(&raw(EV_SYN, SYN_REPORT, 0)), None);
     }
 
     #[test]

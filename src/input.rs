@@ -40,9 +40,20 @@ pub enum Key {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputEvent {
     Pen { phase: Phase, pos: Point, pressure: f32, end: PenEnd },
+    /// The pen tip hovering above the screen without touching it; `None` once it
+    /// leaves hover range or touches down.
+    Hover { pos: Option<Point> },
     /// A finger swipe across the page, already classified by the backend.
     Swipe { direction: SwipeDirection },
+    /// Two fingers pinching or spreading. `scale` is their spread now over their
+    /// spread at `Down`; `center` is the point midway between them, so moving
+    /// both fingers together pans.
+    Pinch { phase: Phase, center: Point, scale: f32 },
     Key(Key),
+    /// The power button was pressed: lock (and sleep) or wake.
+    PowerButton,
+    /// The tablet woke from sleep; whatever woke it, the lock screen should go.
+    Woke,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -8,6 +8,7 @@ mod board_window;
 #[cfg(feature = "clipper")]
 mod clipper;
 mod config;
+mod device_status;
 mod geometry;
 mod gfx;
 mod ink;
@@ -37,8 +38,9 @@ usage:
   marginalia --screenshot <scene> <out.png>
                                       render a scene headlessly (library, notebook,
                                       lasso, reader, reader-settings, contents, reader-notes,
-                                      ai-panel, ai-note, tablet, tablet-connected, pdf,
-                                      library-pdf, pdf:<file.pdf>[:<page>])";
+                                      reader-magnifier, ai-panel, ai-note, tablet,
+                                      tablet-connected, pdf, pdf-magnifier, pdf-zoom, pdf-pinching, library-pdf, lock[:<n>|:all],
+                                      pdf:<file.pdf>[:<page>])";
 
 /// Upper bound on how long the loop sleeps when idle; keeps ticks responsive.
 const IDLE_SLEEP: Duration = Duration::from_millis(4);
@@ -162,12 +164,17 @@ fn run(app: &mut ui::App, platform: &mut impl Platform) {
             platform.present(app.canvas(), region, refresh);
             if refresh == ui::Refresh::Page {
                 // For tuning page turns on the tablet: input to frame, then frame to panel.
-                eprintln!("marginalia: page turn drawn in {} ms, sent in {} ms", drawn.as_millis(), (drawing.elapsed() - drawn).as_millis());
+                eprintln!("marginalia: page turn drawn in {} ms, sent in {} ms", drawn.as_millis(), drawing.elapsed().saturating_sub(drawn).as_millis());
             }
         }
         platform.settle(app.canvas());
-        if started.elapsed() < IDLE_SLEEP {
-            std::thread::sleep(IDLE_SLEEP - started.elapsed());
+        if app.take_sleep_request() {
+            platform.sleep();
+        }
+        // Read the clock once: a second reading can land past IDLE_SLEEP, and
+        // subtracting durations below zero panics (it ended a run on the tablet).
+        if let Some(remaining) = IDLE_SLEEP.checked_sub(started.elapsed()) {
+            std::thread::sleep(remaining);
         }
     }
 }

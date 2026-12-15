@@ -1,7 +1,6 @@
-//! Drawing notebook pages: templates or a PDF page underneath, then ink and AI text.
+//! Drawing notebook pages: templates, ink and AI text.
 
 use crate::geometry::{Point, Rect};
-use crate::gfx::image::GrayImage;
 use crate::gfx::{Canvas, Face, Gray, TextRenderer};
 use crate::library::{Page, Template, TextItem};
 
@@ -55,18 +54,7 @@ pub fn draw_text_item(canvas: &mut Canvas, text: &mut TextRenderer, item: &TextI
 }
 
 pub fn draw_page(canvas: &mut Canvas, text: &mut TextRenderer, page: &Page) {
-    draw_page_over(canvas, text, page, None);
-}
-
-/// Draws `page` with `backdrop` (a rendered PDF page) underneath its ink,
-/// centred on the canvas.
-pub fn draw_page_over(canvas: &mut Canvas, text: &mut TextRenderer, page: &Page, backdrop: Option<&GrayImage>) {
     canvas.clear(Gray::WHITE);
-    if let Some(image) = backdrop {
-        let left = (canvas.width() as usize).saturating_sub(image.width) / 2;
-        let top = (canvas.height() as usize).saturating_sub(image.height) / 2;
-        canvas.draw_gray(left, top, image.width, image.height, &image.pixels);
-    }
     draw_template(canvas, page.template, canvas.bounds());
     for stroke in &page.strokes {
         stroke.render(canvas);

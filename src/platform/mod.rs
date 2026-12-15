@@ -7,6 +7,8 @@
 pub mod device;
 #[cfg(feature = "emulator")]
 pub mod emulator;
+#[cfg(feature = "emulator")]
+pub mod window_fit;
 
 use crate::geometry::Rect;
 use crate::gfx::Canvas;
@@ -20,6 +22,9 @@ pub trait Platform {
     fn present(&mut self, canvas: &Canvas, region: Rect, refresh: Refresh);
     /// Called every loop turn; lets e-ink backends tidy up quick updates.
     fn settle(&mut self, _canvas: &Canvas) {}
+    /// Puts the device to sleep with the lock screen showing. Returns at once;
+    /// on waking, `poll` reports [`InputEvent::Woke`]. The emulator stays awake.
+    fn sleep(&mut self) {}
     /// False once the window closes or the display goes away.
     fn is_running(&mut self) -> bool;
 }

@@ -20,9 +20,9 @@ use crate::board::{Applied, Board, PenColor, BOARD_PORT, BOARD_WIDTH, VIEW_HEIGH
 use crate::geometry::{Point, Rect};
 use crate::gfx::text::Align;
 use crate::gfx::{Canvas, Face, Fonts, Gray, TextRenderer};
-use crate::platform::emulator::window_to_buffer;
+use crate::platform::window_fit::{window_to_buffer, Letterbox, SCALE_MODE};
 use anyhow::Context;
-use minifb::{Key, KeyRepeat, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use recorder::Recorder;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -311,7 +311,7 @@ impl Desk {
 pub fn run(host: &str) -> anyhow::Result<()> {
     let ip: IpAddr = host.parse().with_context(|| format!("{host} is not an IP address"))?;
     let connector = Connector::start(SocketAddr::new(ip, BOARD_PORT));
-    let options = WindowOptions { resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default() };
+    let options = WindowOptions { resize: true, scale_mode: SCALE_MODE, ..WindowOptions::default() };
     let size = (FRAME_WIDTH as usize, FRAME_HEIGHT as usize);
     let mut window = Window::new("Marginalia board", size.0 / INITIAL_WINDOW_DIVISOR, size.1 / INITIAL_WINDOW_DIVISOR, options)?;
     window.set_target_fps(WINDOW_FPS);
@@ -319,6 +319,7 @@ pub fn run(host: &str) -> anyhow::Result<()> {
     let mut input = MouseState::default();
     let mut title = String::new();
     let mut lost_since: Option<Instant> = None;
+    let mut letterbox = Letterbox::default();
     let mut ever_connected = false;
     while window.is_open() {
         if let Some(link) = connector.connected() {
@@ -335,7 +336,7 @@ pub fn run(host: &str) -> anyhow::Result<()> {
         handle_keys(&window, &mut desk, input.at);
         let frame = desk.compose();
         let pixels: Vec<u32> = frame.data().as_chunks::<4>().0.iter().map(|px| (px[0] as u32) << 16 | (px[1] as u32) << 8 | px[2] as u32).collect();
-        window.update_with_buffer(&pixels, size.0, size.1)?;
+        letterbox.show(&mut window, &pixels, size)?;
         let wanted = desk.title();
         if wanted != title {
             window.set_title(&wanted);
