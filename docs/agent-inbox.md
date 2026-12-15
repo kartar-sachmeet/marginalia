@@ -1,0 +1,89 @@
+# Agent inbox: read, annotate and answer coding agents from the tablet
+
+Decided with the owner on 2026-12-15. This is the spec for the first version.
+
+## What it does
+
+An **Agents** folder in the Marginalia library holds one folder per coding
+agent running in herdr on either PC (zenbox and the Mac, mid-dev-singh). Each
+finished reply from an agent becomes a page you can read, write on with the
+pen, and send back. The agent continues from your handwritten feedback.
+
+## Decisions
+
+| Topic | Decision |
+|---|---|
+| What a reply is | The agent's latest finished reply, rendered as a readable page, with a list of the files it touched (openable read-only). |
+| Agents covered | Every herdr/hc agent on both machines, each with its tool's icon. Clean reply adapters for **Claude Code, Codex, Antigravity and Grok Build** before shipping. Any other agent falls back to cleaned-up terminal text from `hc read`. |
+| Subagents | hc subagents (terminals with a `parent`) are nested in the parent's folder under **Helpers**. The parent's badge includes unread helper replies. |
+| History | Every reply is kept, newest first. |
+| Layout | Fixed pages, never reflowed, so ink stays where it was written. **Wide margins** on every page for annotation (see Layout). |
+| Feedback format | Pages with ink, plus an optional blank **Note** page at the end, sent as images with a short prompt. Unmarked pages are skipped. |
+| Feedback routing | To the agent that wrote the reply. For a helper, its parent also gets a one-line note that the owner gave the helper feedback. |
+| Busy agent | Feedback is queued and delivered when the agent's turn ends. The tablet shows "queued" until then. |
+| Offline | Feedback waits on the tablet as "not sent yet" and goes out the next time it reaches zenbox. |
+| Questions | Open `herdr-world ask` questions show at the top of the agent's folder: options as big buttons, free-form answers handwritten and sent as an image. Tool-permission prompts stay on the PC. |
+| New tasks | v1 includes a **New task** page: write the task by hand, pick zenbox or the Mac, a project folder and the agent (Claude, Codex, Antigravity, Grok). |
+| Alerts | Unread badge on the Agents folder and each agent folder, and a dot next to the clock in the status bar. No waking from sleep. |
+| Ended agents | Marked "ended", moved to Archive after 7 days. Nothing is deleted automatically. |
+| Network | zenbox is the hub. The tablet talks only to zenbox, over USB or home Wi-Fi. zenbox reaches the Mac with hc over Tailscale SSH. Nothing new is installed on the tablet. |
+
+## Layout
+
+- Page margins: wide outer margin on the right for notes (about a third of the
+  page width), generous top, bottom and left margins. Constants live in one
+  place so they can be tuned after trying it.
+- Header on each page: agent icon, agent name, machine, project, reply time and
+  "reply N of M".
+- Body: Markdown rendered with headings, lists and monospace code blocks;
+  long code lines wrap with a marker instead of being cut off.
+- Last page of a reply: touched files as tappable entries, then the Note page.
+
+## Architecture
+
+```
+reMarkable (Marginalia)  <-- USB / Wi-Fi -->  zenbox: agent hub (daemon)
+   Agents folder                                 |-- hc events / hc ls (local)
+   reply pages + ink                             |-- hc on mid-dev-singh (Tailscale SSH)
+   outbox (queued feedback)                      |-- per-agent reply adapters
+                                                 '-- herdr-world ask (questions)
+```
+
+- **Hub (zenbox, user systemd service).** Follows `hc events` on both machines.
+  When an agent's turn ends, it reads the reply through that tool's adapter,
+  renders it to fixed page images (same renderer as the tablet, so layout
+  matches), and pushes it to the tablet. It pulls the tablet's outbox, copies
+  feedback images to the agent's machine with `hc put`, and submits the prompt
+  with `hc send` once `hc wait` says the agent is idle.
+- **Adapters.** One per tool, each turning "terminal tN finished turn K" into
+  reply Markdown plus touched files: Claude Code (`~/.claude/projects` JSONL),
+  Codex (`~/.codex/sessions`), Antigravity (`~/.gemini/antigravity`, partly
+  protobuf: the riskiest one), Grok Build (`~/.grok`). Fallback: `hc read`
+  with prompts, spinners and tool chatter stripped.
+- **Tablet.** New library section and a reply view built on the notebook view
+  (fixed pages, ink, undo, lasso). Sync state is stored per reply: unread,
+  read, annotated, queued, sent.
+- **Identity.** Agents are keyed by machine + hc terminal id + session, so a
+  restarted agent with the same pane keeps one folder only while the session
+  is the same.
+
+## Build order
+
+1. Hub skeleton: follow `hc events` on both machines, list agents and helpers,
+   detect finished turns.
+2. Claude Code and Codex adapters; page renderer with the margin layout.
+3. Tablet: Agents folder, reply view, badges, status-bar dot, sync over USB
+   and Wi-Fi.
+4. Feedback: inked pages + Note page, outbox, queue-until-idle, delivery with
+   `hc put` / `hc send`, helper routing.
+5. Antigravity and Grok Build adapters.
+6. Questions from `herdr-world ask`; New task page; archive after 7 days.
+
+## Open risks
+
+- Antigravity stores conversations partly as protobuf; its adapter may need
+  the terminal fallback until the format is understood.
+- The tablet's Wi-Fi address changes; the hub has to find it (mDNS or a
+  saved address that the tablet reports over USB).
+- Handwriting in images depends on each agent's vision; agents without image
+  input (if any) get a note that feedback is attached as files.
