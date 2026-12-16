@@ -1,0 +1,14 @@
+# The agent hub as a user service on the computer: always collecting replies and
+# prompts and sending the tablet's notes. Installed by tools/agents/install-service.
+[Unit]
+Description=Marginalia agent hub (agents' replies to the reMarkable and back)
+After=network-online.target
+
+[Service]
+ExecStart=@REPOSITORY@/tools/agents/hub run
+Environment=PATH=@PATH@
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

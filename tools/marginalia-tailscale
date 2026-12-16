@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Puts Tailscale on the reMarkable, so the agent hub can reach it on any Wi-Fi.
+#
+#   tools/marginalia-tailscale install   download, verify and install Tailscale; start it at boot
+#   tools/marginalia-tailscale login     print the link to approve the tablet on your tailnet
+#   tools/marginalia-tailscale status    whether it's running, and the tablet's Tailscale address
+#   tools/marginalia-tailscale remove    stop it and take it off the tablet
+#
+# The tablet's kernel has no TUN device, so tailscaled runs in userspace mode:
+# other machines on the tailnet can reach the tablet (SSH, for the hub), which is
+# all Marginalia needs. Userspace Tailscale hands incoming connections to
+# localhost, and the tablet's own SSH server only listens on the USB link, so
+# this adds an SSH listener on 127.0.0.1 port 2222 alone (keys only, no
+# passwords): reachable as marginalia-tablet:2222 through Tailscale and nowhere else. The programs and their state live in /home/root, which
+# reMarkable updates keep; the boot service lives in /etc/systemd/system, which
+# an update resets, so run `install` again after one.
+#
+# Settings: RM_HOST (default 10.11.99.1, the USB link), TAILSCALE_VERSION
+# (default: the newest stable release), TAILSCALE_HOSTNAME (default marginalia-tablet).
+set -euo pipefail
+
+RM_HOST="${RM_HOST:-10.11.99.1}"
+TABLET_HOSTNAME="${TAILSCALE_HOSTNAME:-marginalia-tablet}"
+PACKAGES_URL="https://pkgs.tailscale.com/stable"
+ARCHITECTURE="arm"
+INSTALL_DIR="/home/root/.local/tailscale"
+STATE_DIR="/home/root/.local/share/tailscale"
+SOCKET="/run/tailscale/tailscaled.sock"
+UNIT_FILE="/etc/systemd/system/tailscaled.service"
+SERVICE="tailscaled"
+# Port 22 is taken by the USB link's listener (bound to all addresses of usb0).
+TAILNET_SSH_PORT=2222
+SSH_SOCKET="dropbear-tailscale.socket"
+SSH_SOCKET_FILE="/etc/systemd/system/$SSH_SOCKET"
+SSH_SERVICE_FILE="/etc/systemd/system/dropbear-tailscale@.service"
+LOGIN_WAIT_SECONDS=5
+
+on_tablet() { ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$RM_HOST" "$@"; }
+tailscale_cli() { on_tablet "$INSTALL_DIR/tailscale --socket=$SOCKET $*"; }
+
+newest_version() {
+    curl -fsSL "$PACKAGES_URL/?mode=json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["TarballsVersion"])'
+}
+
+install() {
+    local version="${TAILSCALE_VERSION:-$(newest_version)}"
+    local tarball="tailscale_${version}_${ARCHITECTURE}.tgz"
+    local download
+    download="$(mktemp -d)"
+    trap 'rm -rf "$download"' RETURN
+    echo "downloading Tailscale $version for $ARCHITECTURE"
+    curl -fsSL "$PACKAGES_URL/$tarball" -o "$download/$tarball"
+    echo "$(curl -fsSL "$PACKAGES_URL/$tarball.sha256")  $download/$tarball" | sha256sum -c --quiet
+    tar -C "$download" -xzf "$download/$tarball"
+    local unpacked="$download/tailscale_${version}_${ARCHITECTURE}"
+
+    echo "copying it to $RM_HOST:$INSTALL_DIR"
+    on_tablet "mkdir -p $INSTALL_DIR $STATE_DIR"
+    # Stopped first: a running binary can't be overwritten.
+    on_tablet "systemctl stop $SERVICE 2>/dev/null || true"
+    tar -C "$unpacked" -cf - tailscale tailscaled | on_tablet "tar -C $INSTALL_DIR -xf -"
+
+    echo "installing the boot service"
+    on_tablet "cat > $UNIT_FILE" <<UNIT
+[Unit]
+Description=Tailscale for Marginalia (userspace networking; installed by tools/marginalia-tailscale)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$INSTALL_DIR/tailscaled --tun=userspace-networking --statedir=$STATE_DIR --socket=$SOCKET
+RuntimeDirectory=tailscale
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    echo "installing SSH on 127.0.0.1 for Tailscale"
+    on_tablet "cat > $SSH_SOCKET_FILE" <<UNIT
+[Unit]
+Description=SSH for the tailnet only (localhost; installed by tools/marginalia-tailscale)
+ConditionPathExists=!/home/root/.config/remarkable/rm_disable_ssh
+
+[Socket]
+ListenStream=127.0.0.1:$TAILNET_SSH_PORT
+Accept=yes
+
+[Install]
+WantedBy=sockets.target
+UNIT
+    on_tablet "cat > $SSH_SERVICE_FILE" <<'UNIT'
+[Unit]
+Description=SSH per-connection server for the tailnet (keys only)
+Wants=dropbearkey.service
+After=dropbearkey.service
+
+[Service]
+Environment="DROPBEAR_ED25519KEY_DIR=/etc/dropbear"
+# -s: no password logins, only the keys in /home/root/.ssh/authorized_keys.
+ExecStart=-/usr/sbin/dropbear -s -i -r ${DROPBEAR_ED25519KEY_DIR}/dropbear_ed25519_host_key
+StandardInput=socket
+KillMode=process
+UNIT
+    on_tablet "systemctl daemon-reload && systemctl enable --now $SERVICE $SSH_SOCKET"
+    echo "installed. Next (once): tools/marginalia-tailscale login"
+}
+
+login() {
+    # `up` waits for the approval; it is cut short here and the approval still
+    # completes in the background, so this only needs to print the link.
+    tailscale_cli "up --hostname=$TABLET_HOSTNAME --timeout=${LOGIN_WAIT_SECONDS}s" 2>&1 || true
+    local link
+    link="$(tailscale_cli "status --json" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("AuthURL") or "")')"
+    if [[ -n "$link" ]]; then
+        echo "Open this link and approve the tablet: $link"
+    else
+        status
+    fi
+}
+
+status() {
+    on_tablet "systemctl is-active $SERVICE" || true
+    tailscale_cli "status --json" | python3 -c '
+import json, sys
+state = json.load(sys.stdin)
+me = state.get("Self") or {}
+print("state:", state.get("BackendState"))
+print("tablet addresses:", " ".join(me.get("TailscaleIPs") or []) or "none yet")'
+}
+
+remove() {
+    on_tablet "systemctl disable --now $SERVICE $SSH_SOCKET 2>/dev/null || true; rm -f $UNIT_FILE $SSH_SOCKET_FILE $SSH_SERVICE_FILE; systemctl daemon-reload; rm -rf $INSTALL_DIR"
+    echo "removed (its login is kept in $STATE_DIR; delete that too to forget it)"
+}
+
+case "${1:-}" in
+    install) install ;;
+    login) login ;;
+    status) status ;;
+    remove) remove ;;
+    *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

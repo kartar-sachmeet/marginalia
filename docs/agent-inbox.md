@@ -26,7 +26,7 @@ pen, and send back. The agent continues from your handwritten feedback.
 | New tasks | v1 includes a **New task** page: write the task by hand, pick zenbox or the Mac, a project folder and the agent (Claude, Codex, Antigravity, Grok). |
 | Alerts | Unread badge on the Agents folder and each agent folder, and a dot next to the clock in the status bar. No waking from sleep. |
 | Ended agents | Marked "ended", moved to Archive after 7 days. Nothing is deleted automatically. |
-| Network | zenbox is the hub. The tablet talks only to zenbox, over USB or home Wi-Fi. zenbox reaches the Mac with hc over Tailscale SSH. Nothing new is installed on the tablet. |
+| Network | zenbox is the hub. The tablet talks only to zenbox, over USB or Wi-Fi. zenbox reaches the Mac with hc over Tailscale SSH. Later (owner's request, 2026-12-15): a small Tailscale client on the tablet, if it doesn't slow it down, so it syncs from any Wi-Fi. |
 
 ## Layout
 
@@ -39,7 +39,28 @@ pen, and send back. The agent continues from your handwritten feedback.
   long code lines wrap with a marker instead of being cut off.
 - Last page of a reply: touched files as tappable entries, then the Note page.
 
-## Architecture
+## As built (first iteration)
+
+- `tools/agents/hub` (Python, run with `uv`): one `hc ls` lists every agent on
+  both machines with status, turn and parent. When a turn ends it reads the
+  replies with `tools/agents/replies.py`, which it pipes to the agent's machine
+  through `hc exec -i` (nothing installed on the Mac). Claude Code is found from
+  `~/.claude/sessions/<pid>.json`; Codex from its open rollout file, or (newer
+  builds hide their files) the rollout that started when the process did.
+  Antigravity and other agents fall back to their screen text for now.
+- Each reply is typeset to a PDF with Typst (`tools/agents/reply.typ`): the
+  tablet's page size, a 52 mm right margin for notes, the prompt quoted at the
+  top, changed files at the end and a blank Notes page last. The tablet shows
+  it in the existing PDF reader, so notes, lasso, AI, zoom and page turns all work.
+- The tablet mirrors `<data>/agents` into an Agents folder (`src/library/agents.rs`):
+  folders named after the agent with its tool's icon, helpers under Helpers,
+  ended agents moved to Archive after a week, unread counts and a dot by the clock.
+- Send (footer, left of the lasso) writes the reply's notes to `<data>/agents-outbox`.
+  The hub pulls it, runs `marginalia --feedback-pages` on the computer to draw the
+  inked pages exactly as the tablet does (`src/feedback.rs`), copies them beside the
+  agent with `hc put` and prompts it with `hc send` straight away; a busy agent queues it (owner, 2026-12-16). Only an open dialog makes it wait.
+
+## Original architecture sketch
 
 ```
 reMarkable (Marginalia)  <-- USB / Wi-Fi -->  zenbox: agent hub (daemon)

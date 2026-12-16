@@ -239,7 +239,7 @@ impl NotebookView {
                 Some(previous) => self.go_to_page(previous, ctx),
                 None => Action::None,
             },
-            InputEvent::Key(Key::Escape) => Action::Home,
+            InputEvent::Key(Key::Escape) => Action::Back,
             InputEvent::Key(_) | InputEvent::Hover { .. } | InputEvent::Pinch { .. } | InputEvent::PowerButton | InputEvent::Woke => Action::None,
             InputEvent::Pen { phase, pos, pressure, end } => self.handle_pen(phase, pos, pressure, end, canvas, ctx),
         }
@@ -440,7 +440,7 @@ impl NotebookView {
             ToolbarButton::Collapse => self.toolbar_open = !self.toolbar_open,
             ToolbarButton::Home => {
                 self.save(ctx);
-                return Action::Home;
+                return Action::Back;
             }
             ToolbarButton::Pen if self.tool == Tool::Pen => self.popover = Some(Popover::Pens),
             ToolbarButton::Pen => self.tool = Tool::Pen,

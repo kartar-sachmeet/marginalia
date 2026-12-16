@@ -26,12 +26,14 @@ pub struct DeviceStatus {
     pub minute: u8,
     /// None when the system reports no battery.
     pub battery: Option<Battery>,
+    /// The tablet is on a Wi-Fi network.
+    pub wifi: bool,
 }
 
 impl DeviceStatus {
     pub fn read() -> Self {
         let (hour, minute) = local_time();
-        Self { hour, minute, battery: read_battery(Path::new(POWER_SUPPLY_DIR)) }
+        Self { hour, minute, battery: read_battery(Path::new(POWER_SUPPLY_DIR)), wifi: wifi_connected() }
     }
 
     /// "9:05", on a twelve-hour clock like the laptop's.
@@ -44,11 +46,21 @@ impl DeviceStatus {
     }
 }
 
+/// "9:05" for a moment given in seconds since 1970, in local time.
+pub fn clock_label_at(seconds: u64) -> String {
+    let (hour, minute) = local_time_at(seconds as libc::time_t);
+    DeviceStatus { hour, minute, battery: None, wifi: false }.clock_label()
+}
+
 fn local_time() -> (u8, u8) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as libc::time_t)
         .unwrap_or(0);
+    local_time_at(now)
+}
+
+fn local_time_at(now: libc::time_t) -> (u8, u8) {
     // SAFETY: localtime_r only writes into the struct we hand it.
     let mut parts: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&now, &mut parts) }.is_null() {
@@ -57,6 +69,13 @@ fn local_time() -> (u8, u8) {
         return (((minutes / MINUTES_PER_HOUR) % HOURS_PER_DAY) as u8, (minutes % MINUTES_PER_HOUR) as u8);
     }
     (parts.tm_hour as u8, parts.tm_min as u8)
+}
+
+/// The tablet's Wi-Fi is up and joined to a network. (A laptop names its
+/// Wi-Fi differently, so the emulator shows none.)
+fn wifi_connected() -> bool {
+    const WIFI_OPERSTATE: &str = "/sys/class/net/wlan0/operstate";
+    read_trimmed(Path::new(WIFI_OPERSTATE)).as_deref() == Some("up")
 }
 
 /// The first power supply of type "Battery", as the kernel reports it.
@@ -106,7 +125,7 @@ mod tests {
 
     #[test]
     fn clock_uses_twelve_hours() {
-        let at = |hour, minute| DeviceStatus { hour, minute, battery: None }.clock_label();
+        let at = |hour, minute| DeviceStatus { hour, minute, battery: None, wifi: false }.clock_label();
         assert_eq!(at(0, 5), "12:05");
         assert_eq!(at(9, 30), "9:30");
         assert_eq!(at(12, 0), "12:00");

@@ -84,7 +84,7 @@ fn load(request: &Request) -> Option<GrayImage> {
     }
     let full = match &request.book {
         DocumentKind::Ebook { file } => epub_cover(file)?,
-        DocumentKind::Pdf { file } => pdf_first_page(file, request.width * PDF_COVER_OVERSAMPLE, request.height * PDF_COVER_OVERSAMPLE)?,
+        DocumentKind::Pdf { file } | DocumentKind::AgentReply { file } => pdf_first_page(file, request.width * PDF_COVER_OVERSAMPLE, request.height * PDF_COVER_OVERSAMPLE)?,
         _ => return None,
     };
     let card = full.cropped_to_fill(request.width, request.height);

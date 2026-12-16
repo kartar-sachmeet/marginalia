@@ -23,7 +23,7 @@ const DOCUMENTS_DIR: &str = "documents";
 const BOOKS_DIR: &str = "books";
 /// Inside the books folder; where clipped web articles land.
 const ARTICLES_DIR: &str = "articles";
-const ARTICLES_FOLDER_NAME: &str = "Web articles";
+pub const ARTICLES_FOLDER_NAME: &str = "Web articles";
 
 impl Store {
     pub fn open(root: PathBuf) -> anyhow::Result<Self> {

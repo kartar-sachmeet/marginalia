@@ -35,9 +35,34 @@ pub enum Icon {
     TextSize,
     Send,
     Page,
+    /// Coding agents, on their folders in Agents: Claude Code's sunburst,
+    /// Codex's prompt, Antigravity's rising orbit, Grok Build's slashed ring,
+    /// and a plain terminal for any other agent.
+    ClaudeCode,
+    Codex,
+    Antigravity,
+    Grok,
+    Agent,
+    /// A robot's head: the Agents folder.
+    Robot,
+    /// A globe: the Web articles folder.
+    Web,
 }
 
 const ICON_LINE_WIDTH: f32 = 3.0;
+
+impl Icon {
+    /// The icon for a coding agent, by the tool name the agent hub reports.
+    pub fn for_agent(tool: &str) -> Icon {
+        match tool {
+            "claude-code" | "claude" => Icon::ClaudeCode,
+            "codex" => Icon::Codex,
+            "antigravity" => Icon::Antigravity,
+            "grok" => Icon::Grok,
+            _ => Icon::Agent,
+        }
+    }
+}
 
 pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, color: Gray) {
     let unit = |x: f32, y: f32| Point::new(rect.x + x * rect.w, rect.y + y * rect.h);
@@ -118,6 +143,64 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, color: Gray) {
             line(canvas, &[(0.7, 0.2), (0.9, 0.2)]);
         }
         Icon::Folder => line(canvas, &[(0.1, 0.25), (0.4, 0.25), (0.48, 0.35), (0.9, 0.35), (0.9, 0.8), (0.1, 0.8), (0.1, 0.25)]),
+        Icon::ClaudeCode => {
+            const RAYS: usize = 8;
+            for ray in 0..RAYS {
+                let angle = ray as f32 / RAYS as f32 * std::f32::consts::TAU;
+                let (inner, outer) = (0.12, if ray % 2 == 0 { 0.42 } else { 0.32 });
+                line(canvas, &[(0.5 + inner * angle.cos(), 0.5 + inner * angle.sin()), (0.5 + outer * angle.cos(), 0.5 + outer * angle.sin())]);
+            }
+        }
+        Icon::Codex => {
+            line(canvas, &[(0.1, 0.18), (0.9, 0.18), (0.9, 0.82), (0.1, 0.82), (0.1, 0.18)]);
+            line(canvas, &[(0.25, 0.36), (0.42, 0.5), (0.25, 0.64)]);
+            line(canvas, &[(0.5, 0.66), (0.75, 0.66)]);
+        }
+        Icon::Antigravity => {
+            line(canvas, &[(0.5, 0.12), (0.5, 0.62)]);
+            line(canvas, &[(0.32, 0.3), (0.5, 0.12), (0.68, 0.3)]);
+            line(canvas, &[(0.12, 0.6), (0.22, 0.76), (0.5, 0.86), (0.78, 0.76), (0.88, 0.6)]);
+        }
+        Icon::Grok => {
+            const SEGMENTS: usize = 24;
+            let ring: Vec<(f32, f32)> = (0..=SEGMENTS)
+                .map(|i| i as f32 / SEGMENTS as f32 * std::f32::consts::TAU)
+                .map(|angle| (0.5 + 0.34 * angle.cos(), 0.5 + 0.34 * angle.sin()))
+                .collect();
+            line(canvas, &ring);
+            line(canvas, &[(0.15, 0.88), (0.85, 0.12)]);
+        }
+        Icon::Robot => {
+            // Head, antenna, ears, eyes and a mouth.
+            line(canvas, &[(0.2, 0.32), (0.8, 0.32), (0.8, 0.84), (0.2, 0.84), (0.2, 0.32)]);
+            line(canvas, &[(0.5, 0.32), (0.5, 0.16)]);
+            canvas.fill_circle(unit(0.5, 0.13), rect.w * 0.05, color);
+            line(canvas, &[(0.2, 0.5), (0.1, 0.5), (0.1, 0.66), (0.2, 0.66)]);
+            line(canvas, &[(0.8, 0.5), (0.9, 0.5), (0.9, 0.66), (0.8, 0.66)]);
+            canvas.fill_circle(unit(0.37, 0.52), rect.w * 0.065, color);
+            canvas.fill_circle(unit(0.63, 0.52), rect.w * 0.065, color);
+            line(canvas, &[(0.36, 0.7), (0.64, 0.7)]);
+        }
+        Icon::Web => {
+            // A globe: its outline, a meridian, the equator and two parallels.
+            const SEGMENTS: usize = 32;
+            let ellipse = |radius_x: f32, radius_y: f32| -> Vec<(f32, f32)> {
+                (0..=SEGMENTS)
+                    .map(|i| i as f32 / SEGMENTS as f32 * std::f32::consts::TAU)
+                    .map(|angle| (0.5 + radius_x * angle.cos(), 0.5 + radius_y * angle.sin()))
+                    .collect()
+            };
+            line(canvas, &ellipse(0.38, 0.38));
+            line(canvas, &ellipse(0.16, 0.38));
+            line(canvas, &[(0.12, 0.5), (0.88, 0.5)]);
+            line(canvas, &[(0.19, 0.31), (0.81, 0.31)]);
+            line(canvas, &[(0.19, 0.69), (0.81, 0.69)]);
+        }
+        Icon::Agent => {
+            line(canvas, &[(0.15, 0.2), (0.85, 0.2), (0.85, 0.8), (0.15, 0.8), (0.15, 0.2)]);
+            line(canvas, &[(0.15, 0.34), (0.85, 0.34)]);
+            line(canvas, &[(0.3, 0.55), (0.45, 0.55)]);
+        }
         Icon::Notebook => {
             line(canvas, &[(0.22, 0.1), (0.8, 0.1), (0.8, 0.9), (0.22, 0.9), (0.22, 0.1)]);
             line(canvas, &[(0.35, 0.1), (0.35, 0.9)]);

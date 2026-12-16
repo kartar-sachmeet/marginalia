@@ -141,7 +141,7 @@ impl TabletView {
             Some(started) if started.elapsed() >= EXIT_HOLD => {
                 self.hold_started = None;
                 self.leave();
-                Action::Home
+                Action::Back
             }
             Some(_) => Action::Redraw,
             None => self.check_link(),

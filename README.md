@@ -48,7 +48,14 @@ Ebooks chip beside the folder chips, and notebooks straight below as covers), an
   as five bars, rounded up, with a bolt while the cable is in. Only that small spot redraws
   when the minute changes. The tablet's own clock runs on UTC, so `tools/marginalia-device`
   saves this computer's time zone on the tablet when it deploys or starts (override with
-  `RM_TZ=Asia/Kolkata`), and every launch uses it.
+  `RM_TZ=Asia/Kolkata`), and every launch uses it. A Wi-Fi mark shows while the tablet is on
+  Wi-Fi, and a dot while an agent's reply is unread.
+- **Settings**: tap the clock. Wi-Fi on/off, nearby networks (tap one to join; a new one asks
+  for its password on an on-screen keyboard), how soon the tablet sleeps (5 min to never), and
+  battery health, free storage, Tailscale and software versions. Wi-Fi goes through the
+  tablet's own wpa_supplicant over D-Bus, as the stock app does; networks joined here are kept
+  in `wifi-networks.json` (root-only) and given back to it on every start. The laptop window
+  shows pretend networks and never touches the laptop's Wi-Fi.
 - **Lock screen.** The power button saves what's open, shows a work of Shiva or Shakti art (21
   pieces, from the Pashupati seal and the Gudimallam linga through Chola bronzes, Kalighat
   paintings and Raja Ravi Varma to Adiyogi)
@@ -105,7 +112,7 @@ Check the UI without a window:
 ```sh
 cargo run --release -- --screenshot reader-settings /tmp/shot.png
 # scenes: library notebook lasso ai-panel ai-note reader reader-settings contents reader-notes reader-magnifier
-#         tablet tablet-connected pdf pdf-magnifier pdf-zoom pdf-pinching library-pdf, or pdf:<file.pdf>[:<page>] to open any PDF at a page
+#         settings settings-password tablet tablet-connected pdf pdf-magnifier pdf-zoom pdf-pinching library-pdf, or pdf:<file.pdf>[:<page>] to open any PDF at a page
 ```
 
 ## AI setup
@@ -248,9 +255,11 @@ tablet), `RM_MONITOR`. Other remouse flags go in `REMOUSE_ARGS`, e.g. `REMOUSE_A
 | Tablet mode + host script | working on the tablet |
 | Web articles: clipper, send script, pictures in the reader | done; first on-device trial next |
 | Pinch to zoom on PDFs | done; first on-device trial next |
-| Lock screen with Shiva and Shakti art, sleep and wake on the power button, auto-lock after 20 min | sleep and wake work on the tablet |
+| Lock screen with Shiva and Shakti art, sleep and wake on the power button, auto-lock (20 min, set in Settings) | sleep and wake work on the tablet |
 | PDF margin cropping, PDF table of contents, sharp magnifier for ebooks | next |
-| Agent inbox: read, annotate and answer coding agents on both PCs (`docs/agent-inbox.md`) | planned, next |
+| Agent inbox: replies as PDFs to annotate and send back, permission popups, both PCs (`docs/agent-inbox.md`) | working on the tablet; clean Antigravity and Grok replies next |
+| Agent hub as a laptop service (`tools/agents/install-service`), Tailscale on the tablet (`tools/marginalia-tailscale`) | working; notes reach agents over any Wi-Fi |
+| Settings panel: Wi-Fi, sleep timer, battery, storage, Tailscale | done; joining a new network first tried on the tablet next |
 | Handwriting-to-text, renaming via handwriting | later |
 
 Timings on a laptop (release build, 1,240-page book, after a font size change):

@@ -15,6 +15,7 @@ use crate::gfx::icons::{draw_icon, Icon};
 use crate::gfx::text::Align;
 use crate::gfx::{Canvas, Face, Gray, TextRenderer};
 use crate::input::{classify_swipe, InputEvent, Key, Phase, SwipeDirection};
+use crate::library::agents;
 use crate::library::covers::Covers;
 use crate::library::{DocumentKind, DocumentMeta, ItemId, Library, NotebookContent, Template};
 use std::collections::HashMap;
@@ -80,6 +81,11 @@ const SORT_BUTTON_WIDTH: f32 = 170.0;
 /// The reading-progress bar along the bottom of a book's cover.
 const PROGRESS_BAR_HEIGHT: f32 = 8.0;
 const HOME_TITLE: &str = "Marginalia";
+/// The black pill counting unread agent replies on a folder, or marking a new one.
+const BADGE_HEIGHT: f32 = 40.0;
+const BADGE_PADDING: f32 = 14.0;
+const BADGE_INSET: f32 = 12.0;
+const NEW_BADGE_LABEL: &str = "New";
 
 /// Where things sit for the current folder: chips for its folders, then the grid.
 struct Layout {
@@ -104,6 +110,22 @@ impl LibraryView {
         Self { drawer_open: false, section: Section::MyFiles, folder: None, page: 0, menu: None, press: None, thumbnails: HashMap::new(), covers: Covers::new(config::covers_dir()) }
     }
 
+    /// Back at the library after a document: the folder it showed may have gone
+    /// (an agent's folder moves to the archive), in which case it shows home.
+    pub fn without_missing_folder(mut self, library: &Library) -> Self {
+        if self.folder.as_ref().is_some_and(|id| library.folder(id).is_none()) {
+            self.folder = None;
+            self.page = 0;
+        }
+        self
+    }
+
+    pub fn show_folder(&mut self, id: ItemId) {
+        self.section = Section::MyFiles;
+        self.folder = Some(id);
+        self.page = 0;
+    }
+
     // ----- content ------------------------------------------------------------
 
     fn cards(&self, library: &Library) -> Vec<Card> {
@@ -117,10 +139,25 @@ impl LibraryView {
                 let at_home = self.is_home();
                 let shown_here = |d: &DocumentMeta| d.parent.as_deref() == folder && !(at_home && is_book(d));
                 let ebooks = at_home.then_some(Card::Collection(Section::Ebooks));
+                let mut here = documents(&shown_here);
+                let stock_id = folder.and_then(|id| library.folder(id)).and_then(|f| f.stock_id.as_deref());
+                if agents::is_files_folder(stock_id) {
+                    // Files keep the order the reply named them in (their names start 01-, 02-, …).
+                    here.sort_by_key(|card| match card {
+                        Card::Document(id) => library.document(id).and_then(|d| d.kind.book_file()).map(|file| file.to_owned()),
+                        _ => None,
+                    });
+                } else if agents::is_agent_folder(stock_id) {
+                    // An agent's replies read newest first, however they were last opened.
+                    here.sort_by_key(|card| match card {
+                        Card::Document(id) => std::cmp::Reverse(library.document(id).map_or(0, |d| d.created)),
+                        _ => std::cmp::Reverse(0),
+                    });
+                }
                 ebooks
                     .into_iter()
                     .chain(library.subfolders(folder).into_iter().map(|f| Card::Folder(f.id.clone())))
-                    .chain(documents(&shown_here))
+                    .chain(here)
                     .collect()
             }
             Section::Favorites => documents(&|d| d.favorite),
@@ -548,7 +585,7 @@ impl LibraryView {
     fn draw_folder_chip(canvas: &mut Canvas, ctx: &mut UiContext, rect: Rect, card: &Card) {
         let (icon_kind, name) = match card {
             Card::Folder(id) => match ctx.library.folder(id) {
-                Some(folder) => (Icon::Folder, folder.name.clone()),
+                Some(folder) => (folder_icon(folder), folder.name.clone()),
                 None => return,
             },
             Card::Collection(section) => (section_icon(*section), section_name(*section).to_owned()),
@@ -557,7 +594,12 @@ impl LibraryView {
         canvas.fill_rounded_rect(rect, CORNER_RADIUS, Gray::FAINT);
         let icon = Rect::new(rect.x + FOLDER_CHIP_GAP, rect.center().y - FOLDER_CHIP_ICON / 2.0, FOLDER_CHIP_ICON, FOLDER_CHIP_ICON);
         draw_icon(canvas, icon_kind, icon, Gray::DARK);
-        let label = Rect::new(icon.right() + FOLDER_CHIP_GAP / 2.0, rect.y, rect.right() - icon.right() - FOLDER_CHIP_GAP, rect.h);
+        let unread = match card {
+            Card::Folder(id) => agents::unread_in(&ctx.library, id),
+            _ => 0,
+        };
+        let badge_width = if unread > 0 { draw_badge(canvas, &mut ctx.text, rect, &unread.to_string()) + BADGE_INSET } else { 0.0 };
+        let label = Rect::new(icon.right() + FOLDER_CHIP_GAP / 2.0, rect.y, rect.right() - icon.right() - FOLDER_CHIP_GAP - badge_width, rect.h);
         ctx.text.draw_label(canvas, Face::SansBold, SMALL_FONT_PX, label, &name, Gray::BLACK, Align::Left);
     }
 
@@ -598,10 +640,15 @@ impl LibraryView {
                 let Some(folder) = ctx.library.folder(id).cloned() else { return };
                 canvas.fill_rounded_rect(preview, CORNER_RADIUS, Gray::FAINT);
                 let icon_size = preview.w * 0.4;
-                draw_icon(canvas, Icon::Folder, Rect::new(preview.center().x - icon_size / 2.0, preview.center().y - icon_size / 2.0, icon_size, icon_size), Gray::DARK);
+                let icon = folder_icon(&folder);
+                draw_icon(canvas, icon, Rect::new(preview.center().x - icon_size / 2.0, preview.center().y - icon_size / 2.0, icon_size, icon_size), Gray::DARK);
                 let count = ctx.library.documents_in(Some(id)).len() + ctx.library.subfolders(Some(id)).len();
                 ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title_rect, &folder.name, Gray::BLACK, Align::Left);
                 ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, subtitle_rect, &format!("{count} items"), Gray::MID, Align::Left);
+                let unread = agents::unread_in(&ctx.library, id);
+                if unread > 0 {
+                    draw_badge(canvas, &mut ctx.text, Rect::new(preview.x, preview.y, preview.w, BADGE_HEIGHT + 2.0 * BADGE_INSET), &unread.to_string());
+                }
             }
             // Collections are always chips; they never reach the grid.
             Card::Collection(_) => {}
@@ -610,14 +657,21 @@ impl LibraryView {
                 self.draw_document_preview(canvas, ctx, preview, &doc);
                 canvas.stroke_rect(preview, Gray::LIGHT, RULE_WIDTH);
                 let star = if doc.favorite { "★ " } else { "" };
+                let title_rect = match &doc.agent {
+                    Some(agent) => draw_title_icon(canvas, title_rect, Icon::for_agent(&agent.tool)),
+                    None => title_rect,
+                };
                 ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title_rect, &format!("{star}{}", doc.name), Gray::BLACK, Align::Left);
                 ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, subtitle_rect, &describe(&doc), Gray::MID, Align::Left);
+                if doc.unread {
+                    draw_badge(canvas, &mut ctx.text, Rect::new(preview.x, preview.y, preview.w, BADGE_HEIGHT + 2.0 * BADGE_INSET), NEW_BADGE_LABEL);
+                }
             }
         }
     }
 
     fn draw_document_preview(&mut self, canvas: &mut Canvas, ctx: &mut UiContext, preview: Rect, doc: &DocumentMeta) {
-        if is_book(doc) {
+        if doc.kind.book_file().is_some() {
             let (left, top) = (preview.x.round() as usize, preview.y.round() as usize);
             if let Some(cover) = self.covers.get(&doc.id, &doc.kind, preview.w as usize, preview.h as usize) {
                 canvas.draw_gray(left, top, cover.width, cover.height, &cover.pixels);
@@ -681,8 +735,42 @@ fn board_thumbnail(board: &crate::board::Board, width: u32, height: u32) -> Canv
 }
 
 /// EPUBs and PDFs, which live behind the Ebooks chip.
+/// Agents' folders show their tool; every other folder is a folder.
+fn folder_icon(folder: &crate::library::model::Folder) -> Icon {
+    let stock_id = folder.stock_id.as_deref();
+    let top_level_named = |name: &str| folder.parent.is_none() && folder.stock_id.is_none() && folder.name == name;
+    if agents::is_agents_root(stock_id) {
+        return Icon::Robot;
+    }
+    if top_level_named(crate::library::store::ARTICLES_FOLDER_NAME) {
+        return Icon::Web;
+    }
+    if top_level_named(crate::library::model::QUICK_NOTES_FOLDER) {
+        return Icon::QuickNote;
+    }
+    Icon::Folder
+}
+
+/// An icon at the start of a card's title (an agent's tool); returns the room left for the title.
+fn draw_title_icon(canvas: &mut Canvas, title: Rect, icon: Icon) -> Rect {
+    const ICON_GAP: f32 = 10.0;
+    let size = title.h;
+    draw_icon(canvas, icon, Rect::new(title.x, title.y, size, size), Gray::BLACK);
+    Rect::new(title.x + size + ICON_GAP, title.y, title.w - size - ICON_GAP, title.h)
+}
+
 fn is_book(doc: &DocumentMeta) -> bool {
-    doc.kind.book_file().is_some()
+    matches!(doc.kind, DocumentKind::Ebook { .. } | DocumentKind::Pdf { .. })
+}
+
+/// A black pill with `label` in white at the right end of `row`, centred
+/// vertically; returns its width.
+fn draw_badge(canvas: &mut Canvas, text: &mut TextRenderer, row: Rect, label: &str) -> f32 {
+    let width = text.width(Face::SansBold, SMALL_FONT_PX, label) + 2.0 * BADGE_PADDING;
+    let pill = Rect::new(row.right() - BADGE_INSET - width, row.center().y - BADGE_HEIGHT / 2.0, width, BADGE_HEIGHT);
+    canvas.fill_rounded_rect(pill, BADGE_HEIGHT / 2.0, Gray::BLACK);
+    text.draw_label(canvas, Face::SansBold, SMALL_FONT_PX, pill, label, Gray::WHITE, Align::Center);
+    width
 }
 
 fn section_entry(section: Section) -> Option<&'static (Section, &'static str, Icon)> {
@@ -708,6 +796,12 @@ fn describe(doc: &DocumentMeta) -> String {
         a if a < SECONDS_PER_DAY => format!("{} h ago", a / SECONDS_PER_HOUR),
         a => format!("{} days ago", a / SECONDS_PER_DAY),
     };
+    if let Some(sent) = doc.feedback {
+        return match sent.delivered_at {
+            Some(at) => format!("Waiting on the agent · sent {}", crate::device_status::clock_label_at(at)),
+            None => "Waiting on the agent".to_owned(),
+        };
+    }
     match doc.reading_progress {
         Some(progress) => format!("Page {} of {} · {when}", progress.page, progress.pages),
         None => format!("{} · {when}", doc.kind.label()),

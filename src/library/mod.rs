@@ -1,6 +1,7 @@
 //! The document library: folders, notebooks, quick notes, AI notes and ebooks,
 //! and how they are stored on disk.
 
+pub mod agents;
 pub mod model;
 pub mod covers;
 pub mod stock;

@@ -361,6 +361,10 @@ impl Canvas {
         self.pixmap.save_png(path)?;
         Ok(())
     }
+
+    pub fn encode_png(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(self.pixmap.encode_png()?)
+    }
 }
 
 fn paint(color: Gray, alpha: u8) -> Paint<'static> {

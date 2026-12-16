@@ -41,7 +41,7 @@ use crate::reader::layout::{FONT_STEP_PX, MARGIN_STEP, MAX_FONT_PX, MAX_MARGIN, 
 use crate::reader::images::BookImages;
 use crate::reader::{Book, FontFamily, LayoutSettings, Paginator, Position};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const CONTENTS_ROW_HEIGHT: f32 = 96.0;
 const CONTENTS_SIDE_PADDING: f32 = 48.0;
@@ -71,6 +71,13 @@ const LASSO_LINE_WIDTH: f32 = 2.0;
 /// The lasso, AI and magnifier buttons beside the page number.
 const FOOTER_BUTTON: f32 = 64.0;
 const FOOTER_BUTTON_GAP: f32 = 20.0;
+/// How long the footer says what happened to feedback sent to an agent.
+const FEEDBACK_NOTE_DURATION: Duration = Duration::from_secs(6);
+const FEEDBACK_EMPTY_NOTE: &str = "Write on the reply first, then tap Send";
+const FEEDBACK_ALREADY_SENT_NOTE: &str = "Already sent · write more to send again";
+const FEEDBACK_FAILED_NOTE: &str = "Could not send: see the log";
+/// How often an open reply looks for the hub's receipt while its notes are on the way.
+const RECEIPT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 enum Gesture {
     Idle,
@@ -116,6 +123,14 @@ pub struct ReaderView {
     next_corner: PageCorner,
     gesture: Gesture,
     send_requested: bool,
+    /// For an agent's reply: its PDF relative to the agents folder, which the
+    /// hub uses to find the agent. Shows the Send button.
+    agent_reply: Option<String>,
+    feedback_requested: bool,
+    feedback_note: Option<(Instant, String)>,
+    /// The agent's folder name, for "Sent to …".
+    agent_name: String,
+    receipt_checked: Instant,
     last_progress: (usize, usize),
     /// How long the last reflow took to show the first page, shown briefly in the footer.
     last_reflow_ms: Option<u128>,
@@ -157,6 +172,12 @@ impl ReaderView {
                 let (pdf, position) = PdfPages::open(file, meta.name.clone(), saved).map_err(|e| e.to_string())?;
                 (Pages::Pdf(pdf), position)
             }
+            DocumentKind::AgentReply { file } => {
+                // Always the last page: the Notes page, right after the reply's conclusion.
+                let last_page = Position::chapter_start(usize::MAX);
+                let (pdf, position) = PdfPages::open(file, meta.name.clone(), last_page).map_err(|e| e.to_string())?;
+                (Pages::Pdf(pdf), position)
+            }
             _ => return Err("not a book".into()),
         };
         let mut annotations = ctx.store.load_annotations(&id);
@@ -176,6 +197,14 @@ impl ReaderView {
             next_corner: PageCorner::new(Side::Right),
             gesture: Gesture::Idle,
             send_requested: false,
+            agent_reply: match &meta.kind {
+                DocumentKind::AgentReply { file } => file.strip_prefix(crate::config::agents_dir()).ok().map(|path| path.to_string_lossy().into_owned()),
+                _ => None,
+            },
+            feedback_requested: false,
+            feedback_note: None,
+            agent_name: meta.agent.as_ref().map(|agent| agent.name.clone()).unwrap_or_default(),
+            receipt_checked: Instant::now() - RECEIPT_CHECK_INTERVAL,
             last_progress: (0, 0),
             last_reflow_ms: None,
             lasso: LassoContext::new(),
@@ -355,7 +384,7 @@ impl ReaderView {
             InputEvent::Key(Key::Left | Key::Up) | InputEvent::Swipe { direction: SwipeDirection::Backward } => self.previous_page(),
             InputEvent::Key(Key::Escape) => {
                 self.save(ctx);
-                Action::Home
+                Action::Back
             }
             InputEvent::Hover { pos } => self.hover(pos, canvas),
             InputEvent::Pen { phase, pos, pressure, end } => self.handle_pen(phase, pos, pressure, end, canvas, ctx),
@@ -374,7 +403,70 @@ impl ReaderView {
         if std::mem::take(&mut self.send_requested) && self.send_to_ai(ctx) {
             return Action::TurnedPage;
         }
+        if std::mem::take(&mut self.feedback_requested) {
+            // Sent: back to where the reply was opened from; its card says it's waiting on the agent.
+            return if self.send_feedback(ctx) { Action::Back } else { Action::Redraw };
+        }
         action
+    }
+
+    /// Puts this reply's notes in the outbox; the agent hub on the computer
+    /// draws the pages written on and gives them to the agent.
+    /// Returns true when the notes went into the outbox.
+    fn send_feedback(&mut self, ctx: &mut UiContext) -> bool {
+        let Some(reply) = self.agent_reply.clone() else { return false };
+        self.save_annotations(ctx);
+        let has_ink = self.annotations.pages.iter().any(|page| !page.strokes.is_empty() || !page.texts.is_empty());
+        let ink = crate::feedback::ink_fingerprint(&self.annotations);
+        let already_sent = self.sent_feedback(ctx).is_some_and(|sent| sent.ink == ink);
+        let note = if !has_ink {
+            FEEDBACK_EMPTY_NOTE.to_owned()
+        } else if already_sent {
+            FEEDBACK_ALREADY_SENT_NOTE.to_owned()
+        } else {
+            let sent_at = crate::library::model::now_seconds();
+            let item = crate::feedback::OutboxItem { reply, annotations: self.annotations.clone(), sent_at };
+            match crate::feedback::put_in_outbox(&item, &self.id) {
+                Ok(()) => {
+                    if let Some(meta) = ctx.library.document_mut(&self.id) {
+                        meta.feedback = Some(crate::library::model::SentFeedback { ink, sent_at, delivered_at: None });
+                    }
+                    ctx.save_library();
+                    return true;
+                }
+                Err(error) => {
+                    eprintln!("marginalia: could not send feedback: {error}");
+                    FEEDBACK_FAILED_NOTE.to_owned()
+                }
+            }
+        };
+        self.feedback_note = Some((Instant::now(), note));
+        false
+    }
+
+    fn sent_feedback(&self, ctx: &UiContext) -> Option<crate::library::model::SentFeedback> {
+        ctx.library.document(&self.id).and_then(|meta| meta.feedback)
+    }
+
+    fn agent_label(&self) -> &str {
+        if self.agent_name.is_empty() { "the agent" } else { &self.agent_name }
+    }
+
+    /// Notes on their way to the agent: looks for the hub's receipt now and then.
+    /// Returns true when it just arrived.
+    fn check_receipt(&mut self, ctx: &mut UiContext) -> bool {
+        let Some(reply) = self.agent_reply.as_deref() else { return false };
+        let Some(sent) = self.sent_feedback(ctx).filter(|sent| sent.delivered_at.is_none()) else { return false };
+        if self.receipt_checked.elapsed() < RECEIPT_CHECK_INTERVAL {
+            return false;
+        }
+        self.receipt_checked = Instant::now();
+        let Some(receipt) = crate::feedback::read_receipt(reply).filter(|receipt| receipt.sent_at.unwrap_or(0) >= sent.sent_at) else { return false };
+        if let Some(meta) = ctx.library.document_mut(&self.id) {
+            meta.feedback = Some(crate::library::model::SentFeedback { delivered_at: Some(receipt.delivered_epoch), ..sent });
+        }
+        ctx.save_library();
+        true
     }
 
     /// The pen hovering over the page: the magnifier shows what is under it,
@@ -760,8 +852,17 @@ impl ReaderView {
         Self::footer_button(2)
     }
 
+    /// Left of the lasso, on agents' replies only.
+    fn send_feedback_button() -> Rect {
+        Self::footer_button(-2)
+    }
+
     /// The lasso, AI and magnifier buttons, with pen or finger.
     fn press_footer(&mut self, pos: Point) -> Option<Action> {
+        if self.agent_reply.is_some() && Self::send_feedback_button().contains(pos) {
+            self.feedback_requested = true;
+            return Some(Action::Redraw);
+        }
         if Self::magnifier_button().contains(pos) {
             return Some(self.toggle_magnifier());
         }
@@ -968,7 +1069,7 @@ impl ReaderView {
     fn press_chrome(&mut self, pos: Point, ctx: &mut UiContext) -> Option<Action> {
         if Self::back_button().contains(pos) {
             self.save(ctx);
-            return Some(Action::Home);
+            return Some(Action::Back);
         }
         let is_book = self.pages.as_book().is_some();
         if is_book && Self::top_button(0).contains(pos) {
@@ -1023,6 +1124,13 @@ impl ReaderView {
             action = Action::Redraw;
         }
         self.save_sheet_if_changed(ctx);
+        if self.feedback_note.as_ref().is_some_and(|(shown, _)| shown.elapsed() >= FEEDBACK_NOTE_DURATION) {
+            self.feedback_note = None;
+            action = Action::Redraw;
+        }
+        if self.check_receipt(ctx) {
+            action = Action::Redraw;
+        }
         // The footer shows pagination progress; don't redraw the screen for it
         // mid-stroke or while the AI panel or magnifier covers the footer.
         let footer_visible = !self.ai.visible && !self.magnifier.is_on() && matches!(self.gesture, Gesture::Idle);
@@ -1141,12 +1249,32 @@ impl ReaderView {
         if let Some(ms) = self.last_reflow_ms.filter(|_| done < total) {
             label.push_str(&format!("  ·  page ready in {ms} ms"));
         }
+        let sent = self.sent_feedback(ctx).filter(|_| self.agent_reply.is_some());
+        if let Some(sent) = sent {
+            label.push_str(&format!("  ·  waiting on {}", self.agent_label()));
+            if let Some(at) = sent.delivered_at {
+                label.push_str(&format!(" · sent {}", crate::device_status::clock_label_at(at)));
+            }
+        }
+        // What Send just did stands out: black and bold, where the page number was.
+        let (face, colour) = match &self.feedback_note {
+            Some((_, note)) => {
+                label = note.clone();
+                (Face::SansBold, Gray::BLACK)
+            }
+            None => (Face::SansRegular, Gray::MID),
+        };
         let baseline_area = Rect::new(0.0, SCREEN_HEIGHT as f32 - FOOTER_BASELINE_FROM_BOTTOM * 2.0, SCREEN_WIDTH as f32, FOOTER_BASELINE_FROM_BOTTOM * 2.0);
         canvas.fill_rect(baseline_area.inflate(-4.0), Gray::WHITE);
-        ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, baseline_area, &label, Gray::MID, Align::Center);
+        ctx.text.draw_label(canvas, face, SMALL_FONT_PX, baseline_area, &label, colour, Align::Center);
         icon_button(canvas, Self::lasso_button(), Icon::Lasso, self.lasso.is_active());
         icon_button(canvas, Self::ai_button(), Icon::Sparkle, self.ai.visible);
         icon_button(canvas, Self::magnifier_button(), Icon::Magnifier, self.magnifier.is_on());
+        if self.agent_reply.is_some() {
+            // Filled while the notes are waiting for the agent.
+            let waiting = sent.is_some_and(|sent| sent.delivered_at.is_none());
+            icon_button(canvas, Self::send_feedback_button(), Icon::Send, waiting || self.feedback_note.is_some());
+        }
     }
 
     fn draw_top_bar(&self, canvas: &mut Canvas, ctx: &mut UiContext) {

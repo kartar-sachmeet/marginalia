@@ -8,7 +8,9 @@ mod board_window;
 #[cfg(feature = "clipper")]
 mod clipper;
 mod config;
+mod device_settings;
 mod device_status;
+mod feedback;
 mod geometry;
 mod gfx;
 mod ink;
@@ -18,7 +20,9 @@ mod pdf;
 mod platform;
 mod reader;
 mod screenshots;
+mod system_info;
 mod ui;
+mod wifi;
 
 use anyhow::Context;
 use platform::Platform;
@@ -40,7 +44,10 @@ usage:
                                       lasso, reader, reader-settings, contents, reader-notes,
                                       reader-magnifier, ai-panel, ai-note, tablet,
                                       tablet-connected, pdf, pdf-magnifier, pdf-zoom, pdf-pinching, library-pdf, lock[:<n>|:all],
-                                      pdf:<file.pdf>[:<page>])";
+                                      pdf:<file.pdf>[:<page>], agents:<hub inbox>[:<folder>])
+  marginalia --feedback-pages <reply.pdf> <notes.json> <out-dir>
+                                      draw the pages of an agent's reply written on, as
+                                      PNGs for the agent hub; prints their paths";
 
 /// Upper bound on how long the loop sleeps when idle; keeps ticks responsive.
 const IDLE_SLEEP: Duration = Duration::from_millis(4);
@@ -52,6 +59,7 @@ fn main() -> anyhow::Result<()> {
         ["--device"] => run_device(),
         ["--import", path] => import(PathBuf::from(path)),
         ["--screenshot", scene, out] => screenshots::render(scene, &PathBuf::from(out)),
+        ["--feedback-pages", pdf, notes, out_dir] => feedback::run(&PathBuf::from(pdf), &PathBuf::from(notes), &PathBuf::from(out_dir)),
         ["--board"] => run_board(None),
         ["--board", host] => run_board(Some(host)),
         ["--board-screenshot", out] => board_screenshot(&PathBuf::from(out)),
@@ -67,7 +75,9 @@ fn main() -> anyhow::Result<()> {
 pub fn build_context() -> anyhow::Result<ui::UiContext> {
     let store = library::Store::open(config::data_dir()).context("opening the data directory")?;
     let mut library = store.load_library();
-    let added = store.import_new_books(&mut library) + library::stock::sync(&mut library, &config::stock_library_dir());
+    let added = store.import_new_books(&mut library)
+        + library::stock::sync(&mut library, &config::stock_library_dir())
+        + library::agents::sync(&mut library, &config::agents_dir());
     if added > 0 {
         store.save_library(&library)?;
     }

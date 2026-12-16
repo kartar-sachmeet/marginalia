@@ -1,0 +1,1047 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["typst>=0.13"]
+# ///
+"""marginalia agent hub: collects coding agents' replies for the tablet.
+
+Runs on zenbox. One `hc ls` lists every terminal on every machine hc knows
+(this one and the Mac, over Tailscale SSH), with each agent's status, turn
+and parent. When an agent finishes a turn, the hub reads its new replies with
+replies.py (piped to the agent's machine through `hc exec`, so nothing is
+installed there) and stores them in the inbox folder, laid out exactly as the
+tablet's Agents folder:
+
+    <inbox>/<agent key>/agent.json            who it is, where, its parent, live or ended
+    <inbox>/<agent key>/replies/<id>.json     one finished reply each
+    <inbox>/<agent key>/replies/<id>.pdf      the same reply typeset for the tablet (reply.typ)
+    <inbox>/<agent key>/files/<id>/<n>.pdf    files the agent's latest reply changed or
+                                              mentioned, typeset to write on (file.typ)
+    <inbox>/prompts.json                      permission prompts agents are waiting on now;
+                                              the tablet shows them as popups
+
+It copies the inbox to the tablet (into Marginalia's `agents` folder) and
+collects the tablet's outbox: when the owner taps Send on a reply they wrote
+on, `marginalia --feedback-pages` draws those pages with their ink, and the
+hub hands the pictures to the agent straight away (`hc put`, then
+`hc send`). A helper's parent hears that its helper got feedback.
+
+    hub ls      list the agents hc can see, as a tree of parents and helpers
+    hub once    one pass: collect replies, sync with the tablet, deliver feedback
+    hub run     keep doing that until stopped
+
+Settings (environment variables):
+    MARGINALIA_HUB_DIR   where the inbox lives (default ~/.local/share/marginalia-hub)
+    RM_HOSTS             the tablet's addresses (host or host:port), tried in order
+                         (default "10.11.99.1 marginalia-tablet:2222": the USB link,
+                         then its Tailscale name)
+    MARGINALIA_BINARY    marginalia built for this computer (default target/release/marginalia)
+"""
+
+import base64
+import datetime
+import hashlib
+import shutil
+import tempfile
+import json
+import os
+import pathlib
+import re
+import socket
+import subprocess
+import sys
+import time
+
+HUB_DIR = pathlib.Path(os.environ.get("MARGINALIA_HUB_DIR", pathlib.Path.home() / ".local/share/marginalia-hub"))
+INBOX_DIR = HUB_DIR / "inbox"
+STATE_FILE = HUB_DIR / "state.json"
+READER_SCRIPT = pathlib.Path(__file__).resolve().parent / "replies.py"
+REPLY_TEMPLATE = pathlib.Path(__file__).resolve().parent / "reply.typ"
+FILES_SCRIPT = pathlib.Path(__file__).resolve().parent / "files.py"
+FILE_TEMPLATE = pathlib.Path(__file__).resolve().parent / "file.typ"
+OUTBOX_DIR = HUB_DIR / "outbox"
+DELIVERED_DIR = OUTBOX_DIR / "delivered"
+DUPLICATES_DIR = OUTBOX_DIR / "duplicates"
+STALE_DIR = OUTBOX_DIR / "stale"
+ANSWERS_DIR = HUB_DIR / "answers"
+FEEDBACK_PAGES_DIR = HUB_DIR / "feedback-pages"
+REPOSITORY = pathlib.Path(__file__).resolve().parents[2]
+MARGINALIA_BINARY = pathlib.Path(os.environ.get("MARGINALIA_BINARY", REPOSITORY / "target/release/marginalia"))
+
+# USB first (fast, works without Wi-Fi), then the tablet's Tailscale name (any Wi-Fi).
+# Through Tailscale the tablet's SSH listens on 2222 (tools/marginalia-tailscale).
+# The tablet's own address on the USB cable's network.
+USB_TABLET_ADDRESS = "10.11.99.1"
+TABLET_HOSTS = os.environ.get("RM_HOSTS", f"{USB_TABLET_ADDRESS} marginalia-tablet:2222").split()
+TABLET_USER = "root"
+TABLET_DATA_DIR = "/home/root/.local/share/marginalia"
+TABLET_INBOX_DIR = f"{TABLET_DATA_DIR}/agents"
+TABLET_OUTBOX_DIR = f"{TABLET_DATA_DIR}/agents-outbox"
+SSH_CONNECT_TIMEOUT_SECONDS = 3
+TABLET_TIMEOUT_SECONDS = 120
+SSH_CONTROL_PATH = f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/marginalia-hub-%r@%h:%p"
+# While the cable is in, Tailscale picks the USB link as its route to the tablet,
+# and after unplugging it can keep trying that dead route for minutes. A
+# `tailscale ping` makes it look again and find the Wi-Fi route within seconds.
+TAILSCALE_PING = ["tailscale", "ping", "-c", "1", "--timeout", "5s"]
+TAILSCALE_PING_TIMEOUT_SECONDS = 15
+# At most one nudge this often while the tablet stays out of reach (asleep, off Wi-Fi).
+TAILSCALE_NUDGE_INTERVAL_SECONDS = 30
+# Feedback is only typed into an agent that is waiting for its next prompt:
+# "blocked" means a permission question is on screen, which text would answer.
+
+POLL_SECONDS = 3
+
+# Permission prompts: agents hc reports as blocked on a permission dialog.
+PROMPTS_FILE = "prompts.json"
+PERMISSION_KIND = "permission"
+BLOCKED_STATUS = "blocked"
+ANSWER_KIND = "answer"
+PROMPT_SCREEN_LINES = 60
+PROMPT_OPTIONS_SEARCH_LINES = 30
+PROMPT_CONTEXT_LINES = 14
+PROMPT_CONTEXT_MIN_LINES = 5
+PROMPT_ID_LENGTH = 16
+MIN_MENU_OPTIONS = 2
+# A dialog's menu sits at the bottom: below it only a hint line or the box's edge.
+MAX_LINES_BELOW_MENU = 4
+UP_KEY, DOWN_KEY, ENTER_KEY = "up", "down", "enter"
+# The choice that lets the owner say something instead ("No, and tell Claude what
+# to do differently", "Type something", "Other").
+FREE_TEXT_OPTION = re.compile(r"tell .* differently|type something|^other\b|chat about", re.IGNORECASE)
+# After picking that choice, the agent swaps the menu for a text box.
+DIALOG_SETTLE_SECONDS = 1.0
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Dialog boxes drawn with these at the start and end of lines.
+BOX_EDGES = re.compile(r"^\s*[│┃|]\s?|\s?[│┃|]\s*$")
+RULE_LINE = re.compile(r"^\s*[╭╰─━┌└╮╯┐┘]{3,}")
+# "❯ 1. Yes", "  2. Yes, and don't ask again", "› 3. No (esc)"
+OPTION_LINE = re.compile(r"^\s*(?P<cursor>[❯›>▶➤●]\s*)?(?P<number>[1-9])[.)]\s+(?P<label>\S.*?)\s*$")
+# A busy agent's screen, saved until its first finished turn arrives.
+WORKING_REPLY_PREFIX = "working-"
+STILL_WORKING_NOTE = "**Still working.** This is its screen so far; its reply arrives when the turn ends."
+# How many passes in a row an agent must be missing before it counts as closed.
+PASSES_BEFORE_ENDED = 5
+HC_TIMEOUT_SECONDS = 60
+# Terminals that report a status but aren't coding agents.
+NOT_AGENTS = {"bash", "zsh", "fish", "sh", "nu", "pwsh", "herdr-web-browser"}
+# Statuses after which an agent's turn is over and its reply is final.
+TURN_OVER = {"idle", "done", "blocked", "error"}
+# A parent whose agent quit (its terminal is back at a shell) still heads its helpers' folder.
+EXITED_STATUS = "exited"
+# Commands that start each agent, for telling which tool a now-exited parent ran.
+AGENT_COMMANDS = {"agy": "antigravity", "antigravity": "antigravity", "claude": "claude-code", "codex": "codex", "grok": "grok"}
+UNKNOWN_AGENT = "agent"
+RECEIPT_SUFFIX = ".delivered.json"
+
+# Files a reply changed or mentioned, for the tablet's Files folder.
+FILES_DIR_NAME = "files"
+MAX_FILE_BYTES = 2_000_000
+MAX_FILES_PER_REPLY = 12
+MAX_MENTIONS_CHECKED = 40
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"}
+MARKDOWN_SUFFIXES = {".md", ".markdown"}
+PDF_SUFFIX = ".pdf"
+PLAIN_TEXT_SUFFIX = ".txt"
+# Markdown link targets and `code spans` that look like file paths.
+MENTIONED_LINK = re.compile(r"\]\(([^)\s]+)\)")
+MENTIONED_CODE = re.compile(r"`([^`\s]*[A-Za-z0-9_-]\.[A-Za-z0-9]{1,8}(?:[:#][0-9L-]+)?)`")
+NOT_FILE_LINKS = ("http://", "https://", "mailto:", "#")
+SAFE_FILE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+# Agents whose session files replies.py can read; others fall back to the screen.
+READABLE_AGENTS = {"claude-code", "claude", "codex"}
+# How much of the screen a fallback reply keeps.
+FALLBACK_SCREEN_LINES = 200
+KEY_HASH_LENGTH = 8
+# Long prompts are cut on the page; the full text stays in the reply's JSON.
+PROMPT_PREVIEW_CHARS = 900
+AGENT_LABELS = {"claude-code": "Claude Code", "claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "grok": "Grok Build"}
+# A card shows about this much of the reply's first line.
+TITLE_CHARS = 70
+MARKDOWN_MARKS = re.compile(r"^#+\s*|[*_`>]|\[([^\]]*)\]\([^)]*\)")
+# Terminal titles that only say who and where the shell is: "user@host: ~/dir".
+SHELL_TITLE = re.compile(r"^\S+@\S+")
+# Wrappers the agent's harness puts around pasted text.
+HARNESS_TAGS = re.compile(r"</?pasted_content[^>]*>")
+# What a parent agent's message looks like when hc delivers it: <hc from="t44 lead">...</hc>
+HC_MESSAGE = re.compile(r'^<hc from="([^"]*)"[^>]*>(.*?)(?:</hc>)?\s*$', re.DOTALL)
+
+
+def log(message):
+    print(f"[agent-hub] {message}", file=sys.stderr, flush=True)
+
+
+# --- hc --------------------------------------------------------------------------
+
+
+def hc(*arguments, stdin=None):
+    result = subprocess.run(
+        ["hc", *arguments], input=stdin, capture_output=True, text=True, timeout=HC_TIMEOUT_SECONDS
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"hc {arguments[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
+    return result.stdout
+
+
+def hc_json(*arguments):
+    return json.loads(hc(*arguments, "--json"))
+
+
+def split_address(address):
+    """`mid-dev-singh/t15` -> ("mid-dev-singh", "t15"); a bare `t4` is on this machine."""
+    machine, _, terminal = address.rpartition("/")
+    return machine or LOCAL_MACHINE, terminal
+
+
+LOCAL_MACHINE = socket.gethostname()
+
+
+def list_agents():
+    """Every live agent terminal hc can see, keyed by full address."""
+    agents = {}
+    for terminal in hc_json("ls")["terminals"]:
+        if terminal.get("agent") in NOT_AGENTS or terminal.get("state") != "live" or "status" not in terminal:
+            continue
+        agents[terminal["address"]] = terminal
+    return agents
+
+
+def qualified(address, relative_to):
+    """A parent named `t44` by a terminal on the Mac means `mid-dev-singh/t44`."""
+    if not address or "/" in address:
+        return address
+    machine, _ = split_address(relative_to)
+    return address if machine == LOCAL_MACHINE else f"{machine}/{address}"
+
+
+# --- reading replies -------------------------------------------------------------
+
+
+def read_replies(address, terminal):
+    details = hc_json("get", address)
+    foreground = details.get("foreground") or {}
+    request = {
+        "agent": terminal["agent"],
+        "pid": foreground.get("pid") or details.get("pid"),
+        "cwd": foreground.get("cwd") or details.get("cwd"),
+        "argv": foreground.get("argv") or [],
+    }
+    if terminal["agent"] not in READABLE_AGENTS:
+        return screen_reply(address, terminal), details
+    machine, _ = split_address(address)
+    payload = json.dumps(request)
+    if machine == LOCAL_MACHINE:
+        output = subprocess.run(
+            [sys.executable, str(READER_SCRIPT), payload], capture_output=True, text=True, timeout=HC_TIMEOUT_SECONDS
+        ).stdout
+    else:
+        output = hc("exec", "--on", machine, "-i", f"python3 - {shell_quote(payload)}", stdin=READER_SCRIPT.read_text())
+    result = json.loads(output)
+    if not result["replies"] and result.get("error"):
+        log(f"{address}: {result['error']}; using its screen")
+        return screen_reply(address, terminal), details
+    return result, details
+
+
+def replies_so_far(address, terminal):
+    """For an agent that is still busy with its first turn the hub sees: its
+    finished turns if a reader can tell them apart, else its screen so far,
+    kept as its own reply so the finished turn later still arrives as new."""
+    if terminal["agent"] in READABLE_AGENTS:
+        result, details = read_replies(address, terminal)
+        if result["replies"] and not any(reply.get("from_screen") for reply in result["replies"]):
+            return result, details
+    result = screen_reply(address, terminal)
+    for reply in result["replies"]:
+        reply["id"] = f"{WORKING_REPLY_PREFIX}{reply['id']}"
+        reply["text"] = f"{STILL_WORKING_NOTE}\n\n```\n{reply['text']}\n```"
+    return result, hc_json("get", address)
+
+
+def screen_reply(address, terminal):
+    """Until an agent has a reader, its reply is the end of its screen."""
+    text = hc("read", address, "--lines", str(FALLBACK_SCREEN_LINES))
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text).rstrip()
+    reply = {
+        "id": f"turn-{terminal.get('turn', 0)}",
+        "prompt": "",
+        "text": text,
+        "files": [],
+        "started": None,
+        "finished": now_iso(),
+        "from_screen": True,
+    }
+    return {"session": None, "replies": [reply]}
+
+
+def shell_quote(text):
+    return "'" + text.replace("'", "'\"'\"'") + "'"
+
+
+# --- the inbox --------------------------------------------------------------------
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def agent_key(address, created_ms):
+    """One folder per terminal: hc reuses addresses, so its creation time tells them apart."""
+    machine, terminal = split_address(address)
+    digest = hashlib.sha1(f"{address}|{created_ms}".encode()).hexdigest()[:KEY_HASH_LENGTH]
+    return f"{machine}-{terminal}-{digest}"
+
+
+def reply_file_name(reply):
+    stamp = re.sub(r"[^0-9T]", "", (reply.get("finished") or now_iso())[:19])
+    digest = hashlib.sha1(str(reply["id"]).encode()).hexdigest()[:KEY_HASH_LENGTH]
+    return f"{stamp}-{digest}.json"
+
+
+def display_name(terminal, details):
+    """What the owner calls this agent: its hc name, else its herdr tab (an unnamed
+    tab goes by its workspace and number, "Mathematics 5"), else its title or project.
+    The tab comes before the title because titles change with every task."""
+    if terminal.get("name"):
+        return terminal["name"]
+    workspace, _, tab = (terminal.get("where") or "").rpartition(" / ")
+    tab = tab.strip()
+    if tab and not tab.isdigit():
+        return tab
+    if workspace.strip():
+        return f"{workspace.strip()} {tab}".strip()
+    title = (details.get("title") or "").strip()
+    if title and not SHELL_TITLE.match(title) and title.lower() != terminal["agent"]:
+        return title
+    folder = (details.get("foreground") or {}).get("cwd") or terminal.get("cwd") or ""
+    return pathlib.PurePath(folder).name or terminal["agent"]
+
+
+def typeset_reply(agent, reply, pdf_path):
+    """Lays the reply out as fixed pages with reply.typ; ink written on them stays put."""
+    prompt, prompt_label = reply.get("prompt") or "", "You asked"
+    message = HC_MESSAGE.match(prompt)
+    if message:
+        prompt, prompt_label = message.group(2).strip(), f"From {message.group(1)}"
+    prompt = HARNESS_TAGS.sub("", prompt).strip()
+    if len(prompt) > PROMPT_PREVIEW_CHARS:
+        prompt = prompt[:PROMPT_PREVIEW_CHARS].rstrip() + " …"
+    meta = {
+        "name": agent["name"],
+        "agent_label": AGENT_LABELS.get(agent["agent"], agent["agent"]),
+        "machine": agent["machine"],
+        "where": agent.get("where") or agent.get("cwd") or "",
+        "finished": local_time(reply.get("finished")),
+        "has_prompt": bool(prompt),
+        "prompt_label": prompt_label,
+        "files": [relative_to(file, agent.get("cwd")) for file in reply.get("files") or []],
+    }
+    with tempfile.TemporaryDirectory(prefix="marginalia-reply-") as folder:
+        folder = pathlib.Path(folder)
+        shutil.copy(REPLY_TEMPLATE, folder / "reply.typ")
+        (folder / "meta.json").write_text(json.dumps(meta))
+        (folder / "prompt.md").write_text(prompt)
+        (folder / "reply.md").write_text(reply.get("text") or "")
+        import typst  # only the hub's own environment has it
+
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        typst.compile(str(folder / "reply.typ"), output=str(pdf_path), root=str(folder))
+
+
+def reply_title(text):
+    """The reply's first line, without Markdown, short enough for a library card."""
+    for line in text.splitlines():
+        line = MARKDOWN_MARKS.sub(lambda mark: mark.group(1) or "", line).strip()  # links keep their text
+        if line:
+            return line if len(line) <= TITLE_CHARS else line[: TITLE_CHARS - 1].rstrip() + "…"
+    return "Reply"
+
+
+def epoch(timestamp):
+    if not timestamp:
+        return int(time.time())
+    return int(datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp())
+
+
+def local_time(timestamp):
+    if not timestamp:
+        return ""
+    moment = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone()
+    return moment.strftime("%-d %b, %H:%M")
+
+
+def relative_to(file, folder):
+    if folder and file.startswith(folder.rstrip("/") + "/"):
+        return file[len(folder.rstrip("/")) + 1 :]
+    return file
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=1, ensure_ascii=False))
+    temporary.replace(path)
+
+
+def load_state():
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text())
+    return {"agents": {}}
+
+
+def collect(state):
+    """One pass: new replies from agents whose turn ended. Returns what changed."""
+    changes = []
+    live = list_agents()
+    known = state["agents"]
+    for address in live:
+        seen = known.get(address)
+        if seen is None or seen.get("ended"):
+            details = hc_json("get", address)
+            known[address] = {"key": agent_key(address, details.get("created_ms")), "details": details}
+    for address, terminal in list(live.items()):
+        parent = qualified(terminal.get("parent"), address)
+        if parent and parent not in live and parent not in known:
+            register_exited_parent(parent, known, changes)
+    for address, terminal in live.items():
+        seen = known[address]
+        marker = [terminal.get("turn"), terminal.get("status")]
+        parent = qualified(terminal.get("parent"), address)
+        parent_key = known.get(parent, {}).get("key") if parent else None
+        if seen.get("marker") == marker and seen.get("parent_key") == parent_key:
+            continue
+        details = seen.pop("details", None)
+        result = {"session": seen.get("session"), "replies": []}
+        if terminal.get("status") in TURN_OVER:
+            try:
+                result, details = read_replies(address, terminal)
+            except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+                log(f"{address}: {error}")
+                continue
+        elif not saved_reply_ids(INBOX_DIR / seen["key"]):
+            # Working since before the hub saw it: show what there is so far.
+            try:
+                result, details = replies_so_far(address, terminal)
+            except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+                log(f"{address}: {error}")
+                continue
+        elif details is None:
+            details = hc_json("get", address)
+        key = seen["key"]
+        agent_dir = INBOX_DIR / key
+        agent = {
+            "key": key,
+            "address": address,
+            "machine": split_address(address)[0],
+            "agent": terminal["agent"],
+            "name": display_name(terminal, details),
+            "title": details.get("title"),
+            "where": terminal.get("where"),
+            "cwd": (details.get("foreground") or {}).get("cwd") or terminal.get("cwd"),
+            "parent": parent_key,
+            "parent_address": parent,
+            "session": result.get("session"),
+            "status": terminal.get("status"),
+            "state": "live",
+            "ended": None,
+            "updated": now_iso(),
+        }
+        write_json(agent_dir / "agent.json", agent)
+        saved_ids = saved_reply_ids(agent_dir)
+        for reply in result["replies"]:
+            path = agent_dir / "replies" / reply_file_name(reply)
+            # Screen replies are named by when they were read, so the id is what tells a turn apart.
+            if path.exists() or str(reply["id"]) in saved_ids:
+                continue
+            try:
+                typeset_reply(agent, reply, path.with_suffix(".pdf"))
+            except Exception as error:  # one odd reply must not stop the others
+                log(f"{address}: could not typeset {path.name}: {error}")
+                continue
+            details = {"title": reply_title(reply["text"]), "finished_epoch": epoch(reply.get("finished")), "turn": terminal.get("turn")}
+            write_json(path, {**reply, **details})
+            changes.append(f"{address} ({terminal['agent']}): new reply {path.name}")
+        try:
+            changes.extend(collect_latest_files(agent, agent_dir))
+        except (RuntimeError, subprocess.SubprocessError, json.JSONDecodeError) as error:
+            log(f"{address}: could not collect the files of its latest reply: {error}")
+        seen.update(marker=marker, status=terminal.get("status"), session=result.get("session"), parent_address=parent, parent_key=parent_key)
+    machines_listed = {split_address(address)[0] for address in live}
+    for address, seen in known.items():
+        if address in live:
+            seen.pop("missing_passes", None)
+            continue
+        if not seen.get("key") or seen.get("ended"):
+            continue
+        # A machine that dropped out of the listing (asleep, Tailscale hiccup) says
+        # nothing about its agents; an agent missing from a listed machine for a
+        # few passes in a row has closed.
+        if split_address(address)[0] not in machines_listed:
+            continue
+        seen["missing_passes"] = seen.get("missing_passes", 0) + 1
+        if seen["missing_passes"] < PASSES_BEFORE_ENDED:
+            continue
+        seen["ended"] = now_iso()
+        mark_ended(seen["key"], seen["ended"])
+        changes.append(f"{address}: ended")
+    write_json(STATE_FILE, state)
+    return changes
+
+
+def latest_reply(agent_dir):
+    """The newest reply's details file (names start with when it finished)."""
+    details = [path for path in (agent_dir / "replies").glob("*.json") if not path.name.endswith(RECEIPT_SUFFIX)]
+    return max(details, default=None)
+
+
+def mentioned_paths(reply):
+    """Files the reply changed, then the ones it links to or names in `code`."""
+    text = reply.get("text") or ""
+    links = [target for target in MENTIONED_LINK.findall(text) if not target.startswith(NOT_FILE_LINKS)]
+    paths = list(reply.get("files") or []) + links + MENTIONED_CODE.findall(text)
+    return list(dict.fromkeys(paths))[:MAX_MENTIONS_CHECKED]
+
+
+def collect_latest_files(agent, agent_dir):
+    """Copies and typesets the files the agent's latest reply changed or mentioned,
+    once per reply; the tablet shows them in the agent's Files folder."""
+    details_path = latest_reply(agent_dir)
+    if details_path is None or agent.get("state") != "live":
+        return []
+    out_dir = agent_dir / FILES_DIR_NAME / details_path.stem
+    if out_dir.exists():
+        return []
+    reply = json.loads(details_path.read_text())
+    paths = mentioned_paths(reply)
+    fetched = fetch_files(agent, paths) if paths else {"files": [], "skipped": []}
+    out_dir.mkdir(parents=True, exist_ok=True)  # made even when empty: this reply is done
+    written = 0
+    for file in fetched["files"]:
+        if written >= MAX_FILES_PER_REPLY:
+            break
+        name = pathlib.PurePath(file["path"]).name
+        # README.md becomes 01-README.md.pdf; a PDF keeps its own name.
+        typeset_name = name[: -len(PDF_SUFFIX)] if name.lower().endswith(PDF_SUFFIX) else name
+        pdf_path = out_dir / f"{written + 1:02d}-{SAFE_FILE_NAME.sub('-', typeset_name)}.pdf"
+        data = base64.b64decode(file["data"])
+        try:
+            if not typeset_file(agent, reply, file["path"], data, pdf_path):
+                continue
+        except Exception as error:  # one odd file must not stop the others
+            log(f"{agent['address']}: could not typeset {name}: {error}")
+            continue
+        write_json(pdf_path.with_suffix(".json"), {
+            "id": f"{details_path.stem}:{file['path']}",
+            "title": name,
+            "path": file["path"],
+            "reply": details_path.stem,
+            "finished_epoch": reply.get("finished_epoch"),
+        })
+        written += 1
+    return [f"{agent['address']}: {written} file(s) from its latest reply"] if written else []
+
+
+def fetch_files(agent, paths):
+    payload = json.dumps({"cwd": agent.get("cwd"), "paths": paths, "max_bytes": MAX_FILE_BYTES})
+    if agent["machine"] == LOCAL_MACHINE:
+        output = subprocess.run(
+            [sys.executable, str(FILES_SCRIPT), payload], capture_output=True, text=True, timeout=HC_TIMEOUT_SECONDS
+        ).stdout
+    else:
+        output = hc("exec", "--on", agent["machine"], "-i", f"python3 - {shell_quote(payload)}", stdin=FILES_SCRIPT.read_text())
+    return json.loads(output)
+
+
+def typeset_file(agent, reply, source_path, data, pdf_path):
+    """A PDF stays as it is; images, Markdown and text are laid out with file.typ.
+    Returns False for a file the tablet can't show (binary)."""
+    suffix = pathlib.PurePath(source_path).suffix.lower()
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    if suffix == PDF_SUFFIX:
+        pdf_path.write_bytes(data)
+        return True
+    if suffix in IMAGE_SUFFIXES:
+        kind = "image"
+    else:
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        kind = "markdown" if suffix in MARKDOWN_SUFFIXES else "text"
+    content = f"content{suffix or PLAIN_TEXT_SUFFIX}"
+    meta = {
+        "name": agent["name"],
+        "agent_label": AGENT_LABELS.get(agent["agent"], agent["agent"]),
+        "title": pathlib.PurePath(source_path).name,
+        "path": relative_to(source_path, agent.get("cwd")),
+        "finished": local_time(reply.get("finished")),
+        "kind": kind,
+        "content": content,
+        "lang": suffix.lstrip(".") or "txt",
+    }
+    with tempfile.TemporaryDirectory(prefix="marginalia-file-") as folder:
+        folder = pathlib.Path(folder)
+        shutil.copy(FILE_TEMPLATE, folder / "file.typ")
+        (folder / "meta.json").write_text(json.dumps(meta))
+        (folder / content).write_bytes(data)
+        import typst  # only the hub's own environment has it
+
+        typst.compile(str(folder / "file.typ"), output=str(pdf_path), root=str(folder))
+    return True
+
+
+def saved_reply_ids(agent_dir):
+    ids = set()
+    for details in (agent_dir / "replies").glob("*.json"):
+        if details.name.endswith(RECEIPT_SUFFIX):
+            continue
+        try:
+            ids.add(str(json.loads(details.read_text()).get("id")))
+        except (OSError, json.JSONDecodeError):
+            continue
+    return ids
+
+
+def register_exited_parent(address, known, changes):
+    """A helper's parent whose agent has quit: its terminal is a shell now, so hc
+    no longer lists it as an agent, but its folder still holds the helpers."""
+    try:
+        details = hc_json("get", address)
+    except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return  # the terminal itself is gone: the helpers stay at the top
+    key = agent_key(address, details.get("created_ms"))
+    ended = now_iso()
+    terminal = {"agent": agent_from_command(details.get("argv") or []), "where": (details.get("labels") or {}).get("where"), "name": details.get("name")}
+    write_json(INBOX_DIR / key / "agent.json", {
+        "key": key,
+        "address": address,
+        "machine": split_address(address)[0],
+        "agent": terminal["agent"],
+        "name": display_name(terminal, details),
+        "title": details.get("title"),
+        "where": terminal["where"],
+        "cwd": (details.get("foreground") or {}).get("cwd"),
+        "parent": None,
+        "parent_address": None,
+        "session": None,
+        "status": EXITED_STATUS,
+        "state": "ended",
+        "ended": ended,
+        "ended_epoch": int(time.time()),
+        "updated": ended,
+    })
+    known[address] = {"key": key, "ended": ended, "status": EXITED_STATUS}
+    changes.append(f"{address}: its agent has exited; it still heads its helpers")
+
+
+def agent_from_command(argv):
+    """Which agent a terminal was started with, from words like `agy` or `codex` in its command."""
+    for word in argv:
+        tool = AGENT_COMMANDS.get(pathlib.PurePath(word.split()[0] if word.split() else word).name)
+        if tool:
+            return tool
+    return UNKNOWN_AGENT
+
+
+def mark_ended(key, ended):
+    path = INBOX_DIR / key / "agent.json"
+    if path.exists():
+        agent = json.loads(path.read_text())
+        agent.update(state="ended", ended=ended, ended_epoch=int(time.time()), updated=now_iso())
+        write_json(path, agent)
+
+
+# --- the tablet -----------------------------------------------------------------
+
+
+def ssh_command(host):
+    """`host` may carry a port: `marginalia-tablet:2222`."""
+    host, _, port = host.partition(":")
+    port_option = ["-p", port] if port else []
+    return [
+        # accept-new: the tablet's Tailscale address is met for the first time without a prompt.
+        "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}",
+        "-o", "ControlMaster=auto", "-o", f"ControlPath={SSH_CONTROL_PATH}", "-o", "ControlPersist=60",
+        *port_option,
+        f"{TABLET_USER}@{host}",
+    ]
+
+
+last_tailscale_nudge = 0.0
+
+
+def reachable_tablet():
+    """The first of the tablet's addresses that answers, or None."""
+    for host in TABLET_HOSTS:
+        if answers(host) or (is_tailnet_host(host) and nudge_tailscale(host) and answers(host)):
+            return host
+    return None
+
+
+def answers(host):
+    result = subprocess.run([*ssh_command(host), "true"], capture_output=True, timeout=TABLET_TIMEOUT_SECONDS)
+    return result.returncode == 0
+
+
+def is_tailnet_host(host):
+    """Anything but the USB cable is reached through Tailscale."""
+    return host.partition(":")[0] != USB_TABLET_ADDRESS
+
+
+def nudge_tailscale(host):
+    """Makes Tailscale find a working route to `host`. True if it answered."""
+    global last_tailscale_nudge
+    if time.monotonic() - last_tailscale_nudge < TAILSCALE_NUDGE_INTERVAL_SECONDS or not shutil.which(TAILSCALE_PING[0]):
+        return False
+    last_tailscale_nudge = time.monotonic()
+    try:
+        result = subprocess.run([*TAILSCALE_PING, host.partition(":")[0]], capture_output=True, text=True, timeout=TAILSCALE_PING_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return False
+    if result.returncode == 0:
+        log(f"tablet {host}: Tailscale found a new route ({result.stdout.strip()})")
+    return result.returncode == 0
+
+
+def on_tablet(host, command, stdin=None):
+    result = subprocess.run([*ssh_command(host), command], input=stdin, capture_output=True, timeout=TABLET_TIMEOUT_SECONDS)
+    if result.returncode != 0:
+        raise RuntimeError(f"tablet: {command[:60]}: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def push_inbox(host, state):
+    """Copies inbox files the tablet doesn't have yet (or that changed)."""
+    pushed = state.setdefault("pushed", {})
+    changed = []
+    for path in sorted(INBOX_DIR.rglob("*")):
+        if path.is_file() and path.suffix in (".json", ".pdf"):
+            relative = str(path.relative_to(INBOX_DIR))
+            if pushed.get(relative) != path.stat().st_mtime:
+                changed.append(relative)
+    if not changed:
+        return 0
+    archive = subprocess.run(["tar", "-C", str(INBOX_DIR), "-cf", "-", *changed], capture_output=True, check=True).stdout
+    on_tablet(host, f"mkdir -p {TABLET_INBOX_DIR} && tar -C {TABLET_INBOX_DIR} -xf -", stdin=archive)
+    for relative in changed:
+        pushed[relative] = (INBOX_DIR / relative).stat().st_mtime
+    return len(changed)
+
+
+def pull_outbox(host):
+    """Moves feedback the owner sent from the tablet's outbox into the hub's."""
+    names = on_tablet(host, f"mkdir -p {TABLET_OUTBOX_DIR} && cd {TABLET_OUTBOX_DIR} && ls -1").decode().split()
+    names = [name for name in names if name.endswith(".json")]
+    if not names:
+        return []
+    archive = on_tablet(host, f"cd {TABLET_OUTBOX_DIR} && tar -cf - {' '.join(names)}")
+    OUTBOX_DIR.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["tar", "-C", str(OUTBOX_DIR), "-xf", "-"], input=archive, check=True)
+    # Only removed from the tablet once safely here.
+    on_tablet(host, f"cd {TABLET_OUTBOX_DIR} && rm -f {' '.join(names)}")
+    return names
+
+
+# --- feedback -----------------------------------------------------------------------
+
+
+def live_agents_by_key(state):
+    return {seen["key"]: (address, seen) for address, seen in state["agents"].items() if seen.get("key") and not seen.get("ended")}
+
+
+def deliver_feedback(state):
+    """Hands each piece of feedback to its agent straight away; a busy agent queues
+    it itself. Only an open dialog (a permission prompt) makes it wait."""
+    changes = []
+    agents = live_agents_by_key(state)
+    for item_path in sorted(OUTBOX_DIR.glob("*.json")):
+        item = json.loads(item_path.read_text())
+        if item.get("kind") == ANSWER_KIND:
+            try:
+                changes += deliver_answer(item_path, item, state)
+            except (RuntimeError, subprocess.SubprocessError, ValueError) as error:
+                log(f"answer {item_path.name}: {error}")
+            continue
+        key = item["reply"].split("/")[0]
+        if key not in agents:
+            changes.append(f"feedback {item_path.name}: its agent has ended; kept in {OUTBOX_DIR}")
+            item_path.rename(item_path.with_suffix(".undeliverable"))
+            continue
+        address, seen = agents[key]
+        ink = ink_fingerprint(item)
+        delivered_ink = state.setdefault("delivered_ink", {})
+        if delivered_ink.get(item["reply"]) == ink:
+            # A second tap on Send, or the same notes sent again: the agent has them already.
+            DUPLICATES_DIR.mkdir(parents=True, exist_ok=True)
+            item_path.rename(DUPLICATES_DIR / item_path.name)
+            changes.append(f"feedback {item_path.name}: same notes as already delivered; set aside")
+            continue
+        if seen.get("status") == BLOCKED_STATUS:
+            continue  # a dialog is open and typing would answer it: try again next pass
+        try:
+            deliver(item_path, item, address, state)
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            log(f"feedback {item_path.name} for {address}: {error}")
+            continue
+        delivered_ink[item["reply"]] = ink
+        write_receipt(item)
+        DELIVERED_DIR.mkdir(parents=True, exist_ok=True)
+        item_path.rename(DELIVERED_DIR / item_path.name)
+        changes.append(f"{address}: delivered feedback {item_path.name}")
+    return changes
+
+
+def ink_fingerprint(item):
+    return hashlib.sha1(json.dumps(item["annotations"], sort_keys=True).encode()).hexdigest()
+
+
+def write_receipt(item):
+    """Beside the reply, for the tablet to show that the agent got the notes."""
+    reply_pdf = INBOX_DIR / item["reply"]
+    receipt = reply_pdf.with_name(reply_pdf.stem + RECEIPT_SUFFIX)
+    write_json(receipt, {"sent_at": item.get("sent_at"), "delivered_epoch": int(time.time())})
+
+
+def deliver(item_path, item, address, state):
+    reply_pdf = INBOX_DIR / item["reply"]
+    reply = json.loads(reply_pdf.with_suffix(".json").read_text())
+    pages_dir = FEEDBACK_PAGES_DIR / item_path.stem
+    output = subprocess.run(
+        [str(MARGINALIA_BINARY), "--feedback-pages", str(reply_pdf), str(item_path), str(pages_dir)],
+        capture_output=True, text=True, timeout=HC_TIMEOUT_SECONDS,
+    )
+    if output.returncode != 0:
+        raise RuntimeError(f"drawing the pages failed: {output.stderr.strip()}")
+    pages = output.stdout.split()
+    if not pages:
+        raise RuntimeError("no pages with ink")
+    machine, _ = split_address(address)
+    if machine != LOCAL_MACHINE:
+        # `hc put` copies a file beside the terminal and prints where it landed.
+        pages = [hc("put", address, page).strip().splitlines()[-1] for page in pages]
+    listing = "\n".join(f"- {page}" for page in pages)
+    what = f'the file {reply["path"]} that your last reply mentioned' if reply.get("path") else f'your reply "{reply.get("title", "")}"'
+    hc("send", address, (
+        f'The owner read {what} on their reMarkable and wrote feedback on it by hand '
+        f"(in the margins, and on the last page if there's a general note). Look at each page image, read the handwriting "
+        f"carefully, and continue from that feedback:\n{listing}"
+    ))
+    parent = state["agents"].get(address, {}).get("parent_address")
+    if parent and parent in state["agents"] and not state["agents"][parent].get("ended"):
+        hc("send", parent, f"FYI: the owner gave your helper {address} handwritten feedback on its reply \"{reply.get('title', '')}\"; it is continuing from it.")
+
+
+# --- permission prompts --------------------------------------------------------------
+
+
+def read_prompt(address, terminal, state):
+    """The dialog on a blocked agent's screen (a permission prompt or a question):
+    the lines above it and its numbered choices (none when the screen has no menu)."""
+    details = hc_json("get", address)
+    status = details.get("status") or {}
+    if not isinstance(status, dict) or status.get("state") != BLOCKED_STATUS:
+        return None
+    screen = hc("read", address, "--lines", str(PROMPT_SCREEN_LINES))
+    lines = [BOX_EDGES.sub("", ANSI_ESCAPE.sub("", line)).rstrip() for line in screen.splitlines()]
+    options, selected, first_option_line = parse_options(lines)
+    context = prompt_context(lines[:first_option_line] if options else lines)
+    key = state["agents"].get(address, {}).get("key")
+    prompt = {
+        "agent_key": key,
+        "address": address,
+        "name": (json.loads((INBOX_DIR / key / "agent.json").read_text()).get("name") if key and (INBOX_DIR / key / "agent.json").exists() else None) or address,
+        "agent": terminal["agent"],
+        "title": status.get("msg") or ("Permission needed" if status.get("kind") == PERMISSION_KIND else "Waiting for you"),
+        "kind": status.get("kind") or "",
+        "context": context,
+        "options": options,
+        "selected": selected,
+    }
+    prompt["id"] = hashlib.sha1(json.dumps([address, prompt["title"], context, options]).encode()).hexdigest()[:PROMPT_ID_LENGTH]
+    return prompt
+
+
+def parse_options(lines):
+    """The menu at the bottom of the screen: its numbered choices (1., 2., …), the
+    one the cursor is on, and the line it starts at. Only a run of at least two
+    choices with a cursor on one of them and little below it counts, so a
+    numbered list in the agent's own reply is never taken for a menu."""
+    tail_start = max(0, len(lines) - PROMPT_OPTIONS_SEARCH_LINES)
+    best = ([], 0, len(lines))
+    index = tail_start
+    while index < len(lines):
+        match = OPTION_LINE.match(lines[index])
+        if not match or match.group("number") != "1":
+            index += 1
+            continue
+        options, selected, start = [], None, index
+        while index < len(lines) and (match := OPTION_LINE.match(lines[index])) and int(match.group("number")) == len(options) + 1:
+            if match.group("cursor"):
+                selected = len(options)
+            options.append(match.group("label"))
+            index += 1
+        lines_below = sum(1 for line in lines[index:] if line.strip())
+        if len(options) >= MIN_MENU_OPTIONS and selected is not None and lines_below <= MAX_LINES_BELOW_MENU:
+            best = (options, selected, start)
+    return best
+
+
+def prompt_context(lines):
+    """The few lines just above the choices: what the agent wants to do."""
+    context = []
+    for line in reversed(lines):
+        if RULE_LINE.match(line):
+            if context:
+                break
+            continue
+        if not line.strip() and len(context) >= PROMPT_CONTEXT_MIN_LINES:
+            break
+        context.append(line.strip())
+        if len(context) >= PROMPT_CONTEXT_LINES:
+            break
+    # Blank lines only spread the box out on the tablet.
+    return [line for line in reversed(context) if line]
+
+
+def collect_prompts(state):
+    """Writes prompts.json with every permission dialog open now (only when it changed)."""
+    prompts = []
+    for address, terminal in list_agents().items():
+        if terminal.get("status") != BLOCKED_STATUS:
+            continue
+        try:
+            prompt = read_prompt(address, terminal, state)
+        except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+            log(f"{address}: could not read its prompt: {error}")
+            continue
+        if prompt:
+            prompts.append(prompt)
+    path = INBOX_DIR / PROMPTS_FILE
+    ids = [prompt["id"] for prompt in prompts]
+    if state.get("prompt_ids") == ids and path.exists():
+        return prompts, []
+    state["prompt_ids"] = ids
+    write_json(path, {"prompts": prompts})
+    return prompts, [f"permission prompts: {len(prompts)} waiting" ]
+
+
+def deliver_answer(item_path, item, state):
+    """Presses the chosen option, if the same prompt is still on the agent's screen."""
+    address = item.get("address")
+    terminal = list_agents().get(address)
+    prompt = read_prompt(address, terminal, state) if terminal and terminal.get("status") == BLOCKED_STATUS else None
+    writing = item.get("writing_png")
+    if not prompt or prompt["id"] != item.get("prompt") or (item.get("option") is not None and not prompt["options"]):
+        STALE_DIR.mkdir(parents=True, exist_ok=True)
+        item_path.rename(STALE_DIR / item_path.name)
+        return [f"{address}: answer {item_path.name} no longer matches its screen; not pressed"]
+    if writing:
+        said = answer_in_writing(address, prompt, writing, item_path.stem)
+    else:
+        option = int(item["option"])
+        if not 0 <= option < len(prompt["options"]):
+            raise RuntimeError(f"option {option} is not on the prompt")
+        choose(address, prompt, option)
+        said = f'"{prompt["options"][option]}"'
+    DELIVERED_DIR.mkdir(parents=True, exist_ok=True)
+    item_path.rename(DELIVERED_DIR / item_path.name)
+    return [f"{address}: answered {said} from the tablet"]
+
+
+def choose(address, prompt, option):
+    """Moves the dialog's cursor to `option` and presses Enter."""
+    moves = option - prompt["selected"]
+    hc("keys", address, *([DOWN_KEY if moves > 0 else UP_KEY] * abs(moves) + [ENTER_KEY]))
+
+
+def answer_in_writing(address, prompt, writing_png, name):
+    """A handwritten answer: picks the dialog's "tell it what to do differently" /
+    "type something" choice when it has one, then types a prompt pointing at the
+    picture of the handwriting (copied beside the agent if it's on another machine)."""
+    ANSWERS_DIR.mkdir(parents=True, exist_ok=True)
+    picture = ANSWERS_DIR / f"{name}.png"
+    picture.write_bytes(base64.b64decode(writing_png))
+    path = str(picture)
+    if split_address(address)[0] != LOCAL_MACHINE:
+        path = hc("put", address, path).strip().splitlines()[-1]
+    if prompt["options"]:
+        free_text = [index for index, label in enumerate(prompt["options"]) if FREE_TEXT_OPTION.search(label)]
+        if not free_text:
+            raise RuntimeError("its choices have none for answering in words; answer it on the computer")
+        choose(address, prompt, free_text[-1])
+        time.sleep(DIALOG_SETTLE_SECONDS)
+    hc("send", "--force", address, f"The owner answered by hand on their reMarkable. Read the handwriting in this picture and do what it says: {path}")
+    return "in writing"
+
+
+# --- one pass -----------------------------------------------------------------------
+
+
+def run_pass(state):
+    changes = collect(state)
+    changes += collect_prompts(state)[1]
+    host = reachable_tablet()
+    if host:
+        try:
+            pushed = push_inbox(host, state)
+            if pushed:
+                changes.append(f"tablet {host}: copied {pushed} files")
+            changes += [f"tablet {host}: feedback {name}" for name in pull_outbox(host)]
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            log(str(error))
+    changes += deliver_feedback(state)
+    write_json(STATE_FILE, state)
+    return changes
+
+
+# --- commands ---------------------------------------------------------------------
+
+
+def command_ls():
+    agents = list_agents()
+    children = {}
+    for address, terminal in agents.items():
+        children.setdefault(qualified(terminal.get("parent"), address), []).append(address)
+
+    def show(address, depth):
+        terminal = agents[address]
+        label = terminal.get("name") or terminal.get("where") or ""
+        print(f"{'  ' * depth}{address:<22} {terminal['agent']:<12} {terminal.get('status', ''):<8} turn {terminal.get('turn')}  {label}")
+        for child in sorted(children.get(address, [])):
+            show(child, depth + 1)
+
+    for parent in sorted(set(children) - set(agents) - {None}):
+        try:
+            details = hc_json("get", parent)
+        except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            continue
+        agents[parent] = {"agent": agent_from_command(details.get("argv") or []), "status": EXITED_STATUS, "turn": details.get("turn"), "where": (details.get("labels") or {}).get("where")}
+    for address in sorted(agents):
+        if qualified(agents[address].get("parent"), address) not in agents:
+            show(address, 0)
+
+
+def command_once():
+    for change in run_pass(load_state()):
+        print(change)
+
+
+def command_run():
+    state = load_state()
+    log(f"collecting into {INBOX_DIR}")
+    while True:
+        try:
+            for change in run_pass(state):
+                log(change)
+        except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+            log(f"hc unavailable: {error}")
+        time.sleep(POLL_SECONDS)
+
+
+COMMANDS = {"ls": command_ls, "once": command_once, "run": command_run}
+
+if __name__ == "__main__":
+    command = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if command not in COMMANDS:
+        sys.exit(__doc__)
+    COMMANDS[command]()

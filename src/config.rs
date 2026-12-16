@@ -34,6 +34,11 @@ pub fn covers_dir() -> PathBuf {
     data_dir().join("covers")
 }
 
+/// Coding agents' replies, copied in by the agent hub on the computer.
+pub fn agents_dir() -> PathBuf {
+    data_dir().join("agents")
+}
+
 fn config_file() -> PathBuf {
     home_dir().join(".config/marginalia/config.json")
 }

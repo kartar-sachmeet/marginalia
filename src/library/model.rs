@@ -21,6 +21,10 @@ pub enum DocumentKind {
     Pdf { file: PathBuf },
     /// A tall page shared live with the computer (`marginalia --board`).
     Board,
+    /// A coding agent's reply, typeset as a PDF by the agent hub on the computer
+    /// (`tools/agents/hub`). Read and written on like a PDF; feedback goes back
+    /// to the agent.
+    AgentReply { file: PathBuf },
 }
 
 impl DocumentKind {
@@ -32,6 +36,7 @@ impl DocumentKind {
             DocumentKind::Ebook { .. } => "Ebook",
             DocumentKind::Pdf { .. } => "PDF",
             DocumentKind::Board => "Board",
+            DocumentKind::AgentReply { .. } => "Agent reply",
         }
     }
 
@@ -42,7 +47,7 @@ impl DocumentKind {
     /// The file behind a book (EPUB or PDF); notebooks have none.
     pub fn book_file(&self) -> Option<&Path> {
         match self {
-            DocumentKind::Ebook { file } | DocumentKind::Pdf { file } => Some(file),
+            DocumentKind::Ebook { file } | DocumentKind::Pdf { file } | DocumentKind::AgentReply { file } => Some(file),
             _ => None,
         }
     }
@@ -88,6 +93,35 @@ pub struct DocumentMeta {
     /// count at that layout, for the library card.
     #[serde(default)]
     pub reading_progress: Option<ReadingProgress>,
+    /// Arrived (an agent's reply) and not opened yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+    /// Agent replies: the notes last sent back to the agent, so a second tap
+    /// on Send doesn't send them twice, and whether the agent has them yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<SentFeedback>,
+    /// Agent replies and the files they touched: which agent they came from,
+    /// shown as its tool's icon beside the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentTag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTag {
+    /// "Marginalia", "Helper · jepa-2-0".
+    pub name: String,
+    /// The coding tool: "claude-code", "codex", "antigravity", "grok".
+    pub tool: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentFeedback {
+    /// `feedback::ink_fingerprint` of the notes sent.
+    pub ink: u64,
+    /// Seconds since 1970.
+    pub sent_at: u64,
+    #[serde(default)]
+    pub delivered_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +213,9 @@ impl Library {
             position: None,
             last_page: 0,
             reading_progress: None,
+            unread: false,
+            feedback: None,
+            agent: None,
         });
         id
     }
@@ -226,8 +263,10 @@ impl Library {
         docs
     }
 
+    /// Marks a document as just opened or edited: it sorts first and is no longer unread.
     pub fn touch(&mut self, id: &str) {
         if let Some(doc) = self.document_mut(id) {
+            doc.unread = false;
             doc.modified = now_seconds();
         }
     }

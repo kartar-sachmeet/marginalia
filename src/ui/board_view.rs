@@ -134,7 +134,7 @@ impl BoardView {
             return Action::None;
         };
         match tool {
-            Tool::Back => return Action::Home,
+            Tool::Back => return Action::Back,
             Tool::Color(color) => self.color = color,
             Tool::Undo => {
                 self.session.undo();
@@ -148,7 +148,7 @@ impl BoardView {
 
     pub fn handle(&mut self, event: &InputEvent, canvas: &mut Canvas) -> Action {
         match *event {
-            InputEvent::Key(Key::Escape) => Action::Home,
+            InputEvent::Key(Key::Escape) => Action::Back,
             InputEvent::Pen { phase, pos, pressure, end } => self.handle_pen(phase, pos, pressure, end, canvas),
             _ => Action::None,
         }

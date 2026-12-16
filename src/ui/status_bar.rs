@@ -2,6 +2,8 @@
 //!
 //! It sits on its own white box so it can be redrawn by itself when the minute
 //! changes, without repainting (or flashing) the rest of the e-ink screen.
+//! A dot before the clock means an agent's reply is waiting in Agents; a Wi-Fi
+//! mark after it, that the tablet is on Wi-Fi. Tapping it opens the settings.
 
 use std::time::{Duration, Instant};
 
@@ -14,7 +16,13 @@ use crate::gfx::{Canvas, Face, Gray, TextRenderer};
 /// How often to look at the clock and battery; a minute change shows within this.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-const BOX_WIDTH: f32 = 180.0;
+const BOX_WIDTH: f32 = 280.0;
+/// The tap area reaches past the box, which is small for a finger.
+const TAP_MARGIN: f32 = 24.0;
+const WIFI_WIDTH: f32 = 30.0;
+const WIFI_HEIGHT: f32 = 22.0;
+/// The unread-replies dot before the clock.
+const DOT_SIZE: f32 = 12.0;
 const BOX_HEIGHT: f32 = 40.0;
 const GAP: f32 = 10.0;
 
@@ -37,6 +45,8 @@ struct Readout {
     hour: u8,
     minute: u8,
     battery: Option<BatteryBars>,
+    unread_replies: bool,
+    wifi: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,9 +56,9 @@ struct BatteryBars {
 }
 
 impl Readout {
-    fn of(status: DeviceStatus) -> Self {
+    fn of(status: DeviceStatus, unread_replies: bool) -> Self {
         let battery = status.battery.map(|Battery { percent, charging }| BatteryBars { lit: lit_bars(percent), charging });
-        Self { hour: status.hour, minute: status.minute, battery }
+        Self { hour: status.hour, minute: status.minute, battery, unread_replies, wifi: status.wifi }
     }
 }
 
@@ -64,17 +74,18 @@ pub struct StatusBar {
     /// What is on screen now; None before the first draw.
     shown: Option<Readout>,
     polled: Instant,
+    unread_replies: bool,
 }
 
 impl StatusBar {
     /// Follows the real clock and battery.
     pub fn live() -> Self {
-        Self { live: true, latest: DeviceStatus::read(), shown: None, polled: Instant::now() }
+        Self { live: true, latest: DeviceStatus::read(), shown: None, polled: Instant::now(), unread_replies: false }
     }
 
     /// Always shows `status` (for screenshot scenes, which must not change with the time).
     pub fn fixed(status: DeviceStatus) -> Self {
-        Self { live: false, latest: status, shown: None, polled: Instant::now() }
+        Self { live: false, latest: status, shown: None, polled: Instant::now(), unread_replies: false }
     }
 
     /// Reads the clock and battery now and then.
@@ -85,9 +96,14 @@ impl StatusBar {
         }
     }
 
-    /// The screen shows an older time or battery level than the latest reading.
+    /// Whether to show the dot for unread agent replies.
+    pub fn set_unread_replies(&mut self, unread: bool) {
+        self.unread_replies = unread;
+    }
+
+    /// The screen shows an older time, battery level or reply dot than the latest.
     pub fn is_stale(&self) -> bool {
-        self.shown != Some(Readout::of(self.latest))
+        self.shown != Some(Readout::of(self.latest, self.unread_replies))
     }
 
     /// Where the readout goes on screens with nothing else in the way: top centre.
@@ -95,9 +111,14 @@ impl StatusBar {
         Point::new(crate::config::SCREEN_WIDTH as f32 / 2.0, BOX_HEIGHT / 2.0)
     }
 
+    /// Where a tap opens the settings, for the readout centred on `center`.
+    pub fn tap_area(center: Point) -> Rect {
+        Rect::new(center.x - BOX_WIDTH / 2.0, center.y - BOX_HEIGHT / 2.0, BOX_WIDTH, BOX_HEIGHT).inflate(TAP_MARGIN)
+    }
+
     /// Draws the readout centred on `center`.
     pub fn draw(&mut self, canvas: &mut Canvas, text: &mut TextRenderer, center: Point) {
-        let readout = Readout::of(self.latest);
+        let readout = Readout::of(self.latest, self.unread_replies);
         let area = Rect::new(center.x - BOX_WIDTH / 2.0, center.y - BOX_HEIGHT / 2.0, BOX_WIDTH, BOX_HEIGHT);
         canvas.fill_rect(area, Gray::WHITE);
         let clock = self.latest.clock_label();
@@ -106,9 +127,19 @@ impl StatusBar {
             let bolt = if battery.charging { BOLT_WIDTH + GAP / 2.0 } else { 0.0 };
             GAP * 2.0 + bolt + BATTERY_WIDTH + BATTERY_NUB_WIDTH
         });
-        let mut x = center.x - (clock_width + battery_width) / 2.0;
+        let dot_width = if readout.unread_replies { DOT_SIZE + GAP } else { 0.0 };
+        let wifi_width = if readout.wifi { GAP * 2.0 + WIFI_WIDTH } else { 0.0 };
+        let mut x = center.x - (dot_width + clock_width + wifi_width + battery_width) / 2.0;
+        if readout.unread_replies {
+            canvas.fill_circle(Point::new(x + DOT_SIZE / 2.0, center.y), DOT_SIZE / 2.0, Gray::BLACK);
+            x += dot_width;
+        }
         text.draw_label(canvas, Face::SansBold, SMALL_FONT_PX, Rect::new(x, area.y, clock_width, BOX_HEIGHT), &clock, Gray::BLACK, Align::Left);
         x += clock_width + GAP * 2.0;
+        if readout.wifi {
+            draw_wifi(canvas, Rect::new(x, center.y - WIFI_HEIGHT / 2.0, WIFI_WIDTH, WIFI_HEIGHT));
+            x += WIFI_WIDTH + GAP * 2.0;
+        }
         if let Some(battery) = readout.battery {
             let top = center.y - BATTERY_HEIGHT / 2.0;
             if battery.charging {
@@ -136,6 +167,24 @@ fn draw_battery(canvas: &mut Canvas, body: Rect, lit: u8) {
     }
 }
 
+/// The Wi-Fi fan: a dot under two arcs.
+fn draw_wifi(canvas: &mut Canvas, area: Rect) {
+    const ARC_STEPS: usize = 12;
+    const ARC_HALF_ANGLE: f32 = std::f32::consts::FRAC_PI_4;
+    const DOT_RADIUS: f32 = 3.0;
+    let base = Point::new(area.center().x, area.bottom() - DOT_RADIUS);
+    canvas.fill_circle(base, DOT_RADIUS, Gray::BLACK);
+    for radius in [area.h * 0.55, area.h] {
+        let arc: Vec<Point> = (0..=ARC_STEPS)
+            .map(|step| {
+                let angle = -ARC_HALF_ANGLE + 2.0 * ARC_HALF_ANGLE * step as f32 / ARC_STEPS as f32;
+                Point::new(base.x + radius * angle.sin(), base.y - radius * angle.cos())
+            })
+            .collect();
+        canvas.polyline(&arc, Gray::BLACK, RULE_WIDTH * 1.5, u8::MAX);
+    }
+}
+
 /// A lightning bolt: the battery is on the cable.
 fn draw_bolt(canvas: &mut Canvas, area: Rect) {
     let at = |fx: f32, fy: f32| Point::new(area.x + area.w * fx, area.y + area.h * fy);
@@ -147,7 +196,7 @@ fn draw_bolt(canvas: &mut Canvas, area: Rect) {
 mod tests {
     use super::*;
 
-    const STATUS: DeviceStatus = DeviceStatus { hour: 10, minute: 34, battery: Some(Battery { percent: 82, charging: false }) };
+    const STATUS: DeviceStatus = DeviceStatus { hour: 10, minute: 34, battery: Some(Battery { percent: 82, charging: false }), wifi: true };
 
     #[test]
     fn a_fixed_readout_is_stale_only_until_drawn() {

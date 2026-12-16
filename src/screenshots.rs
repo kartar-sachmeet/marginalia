@@ -42,6 +42,21 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
     if let Some((file, _)) = &pdf {
         add_pdf(&home.join("books"), file)?;
     }
+    // `agents:<hub inbox>[:<folder name>]` shows the Agents folder (or the first
+    // folder whose name starts with the given text, or home for an empty one)
+    // filled from an agent hub inbox.
+    let agents = scene.strip_prefix("agents:").map(|spec| match spec.split_once(':') {
+        Some((inbox, folder)) => (PathBuf::from(inbox), folder.to_owned()),
+        None => (PathBuf::from(spec), crate::library::agents::AGENTS_FOLDER_NAME.to_owned()),
+    });
+    if let Some((inbox, _)) = &agents {
+        copy_dir(inbox, &home.join("agents")).with_context(|| format!("copying {}", inbox.display()))?;
+    }
+    // `permission` puts up a sample permission prompt over the library.
+    if scene == "permission" {
+        std::fs::create_dir_all(home.join("agents"))?;
+        std::fs::write(home.join("agents/prompts.json"), SAMPLE_PROMPT)?;
+    }
     let mut ctx = crate::build_context()?;
     seed_library(&mut ctx)?;
     let pdf_id = ctx.library.documents.iter().find(|d| matches!(d.kind, DocumentKind::Pdf { .. })).map(|d| d.id.clone());
@@ -51,9 +66,43 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
     let article_id = article.as_ref().and_then(|_| {
         ctx.library.documents.iter().find(|d| matches!(&d.kind, DocumentKind::Ebook { file } if file.starts_with(home.join("books/articles")))).map(|d| d.id.clone())
     });
+    let agents_folder = agents.as_ref().and_then(|(_, name)| ctx.library.folders.iter().find(|f| f.name.starts_with(name.as_str())).map(|f| f.id.clone()));
     let mut app = App::new(ctx);
     app.freeze_status(SCENE_STATUS);
     settle(&mut app);
+    // `settings` taps the clock to open the settings; `settings-password` goes
+    // on to the password page for a network (with the emulator's pretend Wi-Fi).
+    if let Some(page) = scene.strip_prefix("settings") {
+        let clock = Point::new(crate::config::SCREEN_WIDTH as f32 / 2.0, 20.0);
+        for phase in [Phase::Down, Phase::Up] {
+            app.handle(InputEvent::Pen { phase, pos: clock, pressure: 1.0, end: PenEnd::Finger });
+        }
+        settle(&mut app);
+        if page == "-password" {
+            app.show_settings_password("Library");
+        }
+        app.frame();
+        app.canvas().save_png(out)?;
+        println!("{scene}: wrote {}", out.display());
+        return Ok(());
+    }
+    if scene == "permission" {
+        app.show_waiting_prompt();
+        app.frame();
+        app.canvas().save_png(out)?;
+        println!("{scene}: wrote {}", out.display());
+        return Ok(());
+    }
+    if let Some((_, name)) = &agents {
+        // An empty name (`agents:<inbox>:`) shows the home screen with the Agents folder on it.
+        if !name.is_empty() {
+            app.open_folder(agents_folder.with_context(|| format!("no folder named {name}"))?);
+            settle(&mut app);
+        }
+        app.canvas().save_png(out)?;
+        println!("{scene}: wrote {}", out.display());
+        return Ok(());
+    }
     if let (Some((_, page)), Some(id), false) = (&pdf, pdf_id, scene == "library-pdf") {
         app.open_document(id);
         settle_pdf(&mut app);
@@ -114,13 +163,27 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 /// The page the `pdf` scene writes on.
 const SAMPLE_PDF_PAGE: usize = 2;
 const SAMPLE_PDF_PAGES: usize = 5;
 
 /// Puts `file` (or, if empty, a sample paper) into the books folder.
 /// Screenshots must not change with the time of day or the laptop's battery.
-const SCENE_STATUS: DeviceStatus = DeviceStatus { hour: 10, minute: 34, battery: Some(Battery { percent: 82, charging: false }) };
+const SCENE_STATUS: DeviceStatus = DeviceStatus { hour: 10, minute: 34, battery: Some(Battery { percent: 82, charging: false }), wifi: true };
 
 fn add_pdf(books: &Path, file: &Path) -> anyhow::Result<()> {
     if file.as_os_str().is_empty() {
@@ -452,6 +515,8 @@ fn settle_pdf(app: &mut App) {
         settle(app);
     }
 }
+
+const SAMPLE_PROMPT: &str = r#"{"prompts":[{"id":"sample","agent_key":"zenbox-t9-0","address":"t9","name":"Marginalia","agent":"claude-code","title":"Bash command","kind":"permission","context":["Bash command","cargo test --release --features emulator","Run the whole test suite with the emulator backend","Do you want to proceed?"],"options":["Yes","Yes, and don't ask again for cargo test commands in /home/me/Projects/marginalia","No, and tell Claude what to do differently (esc)"]}]}"#;
 
 fn settle(app: &mut App) {
     let deadline = Instant::now() + SETTLE_TIMEOUT;

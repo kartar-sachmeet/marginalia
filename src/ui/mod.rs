@@ -4,17 +4,20 @@ mod ai_drawing;
 mod ai_panel;
 mod board_view;
 mod helper_sheet;
+mod keyboard;
 mod lasso_context;
 mod library_view;
 pub mod lock_screen;
 mod magnifier;
 mod notebook_view;
 mod page_corner;
-mod page_render;
+pub mod page_render;
 mod pdf_zoom;
+mod permission_popup;
 mod quick_menu;
 mod reader_pages;
 mod reader_view;
+mod settings_panel;
 mod status_bar;
 mod tablet_link;
 mod tablet_view;
@@ -22,16 +25,18 @@ mod theme;
 mod widgets;
 
 use crate::config::{SCREEN_HEIGHT, SCREEN_WIDTH};
-use crate::geometry::Rect;
+use crate::geometry::{Point, Rect};
 use crate::gfx::{Canvas, TextRenderer};
 use crate::input::{InputEvent, Key, Phase};
 use crate::library::{DocumentKind, ItemId, Library, Store};
 use board_view::BoardView;
 use library_view::LibraryView;
+use permission_popup::{PermissionPopups, PopupInput};
 use lock_screen::LockScreen;
 use notebook_view::NotebookView;
 use reader_view::ReaderView;
 use tablet_view::TabletView;
+use settings_panel::{SettingsInput, SettingsPanel};
 use status_bar::StatusBar;
 use std::time::{Duration, Instant};
 
@@ -64,7 +69,10 @@ pub enum Action {
     None,
     Redraw,
     Open(ItemId),
+    /// The library's home screen (the quick menu's Home).
     Home,
+    /// Back to the library as it was when the open screen was opened (its folder).
+    Back,
     EnterTabletMode,
     /// Internal to views: the page corner was tapped or a finger swiped forward.
     NextPage,
@@ -103,11 +111,12 @@ const IMPORT_CHECK_INTERVAL: Duration = Duration::from_secs(4);
 /// How long the lock screen stays up before the tablet sleeps: long enough for
 /// the panel to finish its full refresh of the artwork.
 const SLEEP_AFTER_LOCK: Duration = Duration::from_secs(3);
-/// With no pen, touch or button input for this long, the tablet locks and sleeps.
-const AUTO_LOCK_AFTER: Duration = Duration::from_secs(20 * 60);
 /// After waking, ignore the power button this long: the press that woke the
 /// tablet can arrive late and would lock it again straight away.
 const WAKE_PRESS_GRACE: Duration = Duration::from_secs(2);
+/// A permission prompt waits until the pen has been still this long, so it
+/// never covers the screen mid-stroke.
+const POPUP_AFTER_STILL: Duration = Duration::from_millis(1500);
 
 /// The tablet is locked: the lock screen is up, and the tablet sleeps soon after.
 struct Locked {
@@ -135,6 +144,16 @@ pub struct App {
     sleep_wanted: bool,
     woke_at: Option<Instant>,
     last_input: Instant,
+    popups: PermissionPopups,
+    /// The library as it was when a document was opened from it, for Back.
+    previous_library: Option<LibraryView>,
+    /// The popup was just put up: draw it over the screen without redrawing the screen.
+    popup_to_draw: bool,
+    settings: SettingsPanel,
+    /// Like `popup_to_draw`, for the settings panel.
+    settings_to_draw: bool,
+    /// The pen went down on the clock: lifting it there opens the settings.
+    status_pressed: bool,
 }
 
 impl App {
@@ -155,18 +174,47 @@ impl App {
             sleep_wanted: false,
             woke_at: None,
             last_input: Instant::now(),
+            popups: PermissionPopups::load(),
+            previous_library: None,
+            popup_to_draw: false,
+            settings: SettingsPanel::new(),
+            settings_to_draw: false,
+            status_pressed: false,
         }
     }
 
     /// Shows `status` instead of the real clock and battery (for screenshot scenes).
     pub fn freeze_status(&mut self, status: crate::device_status::DeviceStatus) {
         self.status = StatusBar::fixed(status);
+        self.status.set_unread_replies(crate::library::agents::any_unread(&self.ctx.library));
         self.needs_redraw = true;
     }
 
     /// Opens a document directly, as tapping its card would (used by screenshot scenes).
     pub fn open_document(&mut self, id: ItemId) {
         self.apply(Action::Open(id));
+    }
+
+    /// Shows a folder in the library, as tapping it would (used by screenshot scenes).
+    pub fn open_folder(&mut self, id: ItemId) {
+        if let Route::Library(view) = &mut self.route {
+            view.show_folder(id);
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Puts up a waiting permission prompt now, without waiting for the pen to
+    /// be still (used by screenshot scenes).
+    pub fn show_waiting_prompt(&mut self) {
+        self.popups.poll();
+        self.popups.show(&mut self.ctx.text);
+        self.popup_to_draw = true;
+    }
+
+    /// Shows the settings' password page for `ssid` (used by screenshot scenes).
+    pub fn show_settings_password(&mut self, ssid: &str) {
+        self.settings.show_password_page(ssid);
+        self.settings_to_draw = true;
     }
 
     pub fn canvas(&self) -> &Canvas {
@@ -180,6 +228,37 @@ impl App {
             InputEvent::Woke => return self.wake(),
             _ if self.locked.is_some() => return,
             _ => {}
+        }
+        match self.settings.handle(&event, &mut self.canvas, &mut self.ctx.text) {
+            SettingsInput::NotOpen => {}
+            SettingsInput::Consumed => return,
+            SettingsInput::Painted => {
+                self.painted = true;
+                return;
+            }
+            SettingsInput::Repaint => {
+                self.settings_to_draw = true;
+                return;
+            }
+            SettingsInput::Closed => {
+                self.needs_redraw = true;
+                return;
+            }
+        }
+        match self.popups.handle(&event, &mut self.canvas) {
+            PopupInput::NotShown => {}
+            PopupInput::Consumed => return,
+            PopupInput::Repaint => {
+                self.popup_to_draw = true;
+                return;
+            }
+            PopupInput::Closed => {
+                self.needs_redraw = true;
+                return;
+            }
+        }
+        if self.tap_on_status(&event) {
+            return;
         }
         if event == InputEvent::Key(Key::Menu) {
             self.menu_open = !self.menu_open;
@@ -204,6 +283,30 @@ impl App {
             Route::Board(view) => view.handle(&event, &mut self.canvas),
         };
         self.apply(action);
+    }
+
+    /// A tap on the clock and battery opens the settings. Takes the pen from
+    /// the screen below while it's down there. Not in tablet mode, where the pen
+    /// belongs to the computer.
+    fn tap_on_status(&mut self, event: &InputEvent) -> bool {
+        let InputEvent::Pen { phase, pos, .. } = *event else { return false };
+        if matches!(self.route, Route::Tablet(_)) || self.menu_open {
+            return false;
+        }
+        let area = StatusBar::tap_area(self.status_center());
+        match phase {
+            Phase::Down if area.contains(pos) => self.status_pressed = true,
+            Phase::Up if self.status_pressed => {
+                self.status_pressed = false;
+                if area.contains(pos) {
+                    self.settings.open();
+                    self.settings_to_draw = true;
+                }
+                return true;
+            }
+            _ => {}
+        }
+        self.status_pressed
     }
 
     fn power_button(&mut self) {
@@ -259,12 +362,21 @@ impl App {
             }
             return;
         }
-        if self.last_input.elapsed() >= AUTO_LOCK_AFTER {
+        if self.settings.settings().sleep_after().is_some_and(|after| self.last_input.elapsed() >= after) {
             self.lock();
             return;
         }
         self.import_new_books();
         self.status.poll();
+        if self.settings.poll() {
+            self.settings_to_draw = true;
+        }
+        if self.settings.is_open() {
+            return; // the screen under the settings waits
+        }
+        if self.show_permission_prompts() {
+            return; // the screen under a prompt waits
+        }
         let action = match &mut self.route {
             Route::Library(view) => view.tick(),
             Route::Notebook(view) => view.tick(&mut self.ctx),
@@ -275,13 +387,32 @@ impl App {
         self.apply(action);
     }
 
-    /// Picks up EPUBs copied in while Marginalia runs, e.g. by `marginalia-send`.
+    /// Puts up a waiting permission prompt once the pen is still, and takes one
+    /// down that was answered on the computer. True while a prompt is up.
+    fn show_permission_prompts(&mut self) -> bool {
+        if self.popups.poll() {
+            self.needs_redraw = true;
+        }
+        // Tablet mode lends the pen to the computer, where the agent is anyway.
+        let can_show = !matches!(self.route, Route::Tablet(_)) && !self.menu_open && !self.canvas.is_dirty();
+        if self.popups.wants_to_show() && can_show && self.last_input.elapsed() >= POPUP_AFTER_STILL {
+            self.popups.show(&mut self.ctx.text);
+            self.popup_to_draw = true;
+        }
+        self.popups.is_shown()
+    }
+
+    /// Picks up EPUBs copied in while Marginalia runs, e.g. by `marginalia-send`,
+    /// and agents' replies copied in by the agent hub.
     fn import_new_books(&mut self) {
         if self.import_checked.elapsed() < IMPORT_CHECK_INTERVAL {
             return;
         }
         self.import_checked = Instant::now();
-        if self.ctx.store.import_new_books(&mut self.ctx.library) > 0 {
+        let books = self.ctx.store.import_new_books(&mut self.ctx.library);
+        let replies = crate::library::agents::sync(&mut self.ctx.library, &crate::config::agents_dir());
+        self.status.set_unread_replies(crate::library::agents::any_unread(&self.ctx.library));
+        if books + replies > 0 {
             self.ctx.save_library();
             if matches!(self.route, Route::Library(_)) {
                 self.needs_redraw = true;
@@ -304,12 +435,21 @@ impl App {
             }
             Action::Home => {
                 self.close_current();
+                self.previous_library = None;
                 self.route = Route::Library(LibraryView::new());
+                self.needs_redraw = true;
+            }
+            Action::Back => {
+                self.close_current();
+                let view = self.previous_library.take().map(|view| view.without_missing_folder(&self.ctx.library));
+                self.route = Route::Library(view.unwrap_or_else(LibraryView::new));
                 self.needs_redraw = true;
             }
             Action::Open(id) => self.open(id),
             Action::EnterTabletMode => {
-                self.route = Route::Tablet(TabletView::enter());
+                if let Route::Library(view) = std::mem::replace(&mut self.route, Route::Tablet(TabletView::enter())) {
+                    self.previous_library = Some(view);
+                }
                 self.needs_redraw = true;
             }
         }
@@ -320,7 +460,7 @@ impl App {
         self.close_current();
         let route = match kind {
             DocumentKind::Board => Route::Board(Box::new(BoardView::open(id, &mut self.ctx))),
-            DocumentKind::Ebook { .. } | DocumentKind::Pdf { .. } => match ReaderView::open(id, &mut self.ctx) {
+            DocumentKind::Ebook { .. } | DocumentKind::Pdf { .. } | DocumentKind::AgentReply { .. } => match ReaderView::open(id, &mut self.ctx) {
                 Ok(view) => Route::Reader(Box::new(view)),
                 Err(error) => {
                     eprintln!("marginalia: could not open book: {error}");
@@ -332,7 +472,9 @@ impl App {
                 None => return,
             },
         };
-        self.route = route;
+        if let Route::Library(view) = std::mem::replace(&mut self.route, route) {
+            self.previous_library = Some(view);
+        }
         self.needs_redraw = true;
     }
 
@@ -372,12 +514,20 @@ impl App {
                 quick_menu::draw(&mut self.canvas, &mut self.ctx.text);
             }
         }
+        let popup_only = std::mem::take(&mut self.popup_to_draw) && !full_redraw;
+        if full_redraw || popup_only {
+            self.popups.draw(&mut self.canvas, &mut self.ctx.text);
+        }
+        let settings_only = std::mem::take(&mut self.settings_to_draw) && !full_redraw;
+        if full_redraw || settings_only {
+            self.settings.draw(&mut self.canvas, &mut self.ctx.text);
+        }
         let status_only = !full_redraw && self.status_wants_redraw();
         if status_only {
             self.draw_status();
         }
         let painted = std::mem::take(&mut self.painted);
-        let refresh = match (page_turned, full_redraw || status_only || painted) {
+        let refresh = match (page_turned, full_redraw || status_only || painted || popup_only || settings_only) {
             (true, _) => Refresh::Page,
             (false, true) => Refresh::Ui,
             (false, false) => Refresh::Ink,
@@ -391,11 +541,15 @@ impl App {
         self.status.is_stale() && !self.menu_open && !self.canvas.is_dirty()
     }
 
-    fn draw_status(&mut self) {
-        let center = match &self.route {
+    fn status_center(&self) -> Point {
+        match &self.route {
             Route::Board(_) => BoardView::status_center(),
             _ => StatusBar::default_center(),
-        };
+        }
+    }
+
+    fn draw_status(&mut self) {
+        let center = self.status_center();
         self.status.draw(&mut self.canvas, &mut self.ctx.text, center);
     }
 
