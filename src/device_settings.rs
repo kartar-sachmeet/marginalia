@@ -16,6 +16,9 @@ pub struct DeviceSettings {
     /// locks and sleeps; None never.
     #[serde(default = "default_sleep_minutes")]
     pub sleep_after_minutes: Option<u32>,
+    /// Set while the page for files from a computer is switched on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_page: Option<crate::web::Access>,
 }
 
 fn default_sleep_minutes() -> Option<u32> {
@@ -24,7 +27,7 @@ fn default_sleep_minutes() -> Option<u32> {
 
 impl Default for DeviceSettings {
     fn default() -> Self {
-        Self { sleep_after_minutes: default_sleep_minutes() }
+        Self { sleep_after_minutes: default_sleep_minutes(), files_page: None }
     }
 }
 

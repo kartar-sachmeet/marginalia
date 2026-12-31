@@ -25,6 +25,7 @@ mod tablet_view;
 mod theme;
 mod widgets;
 
+use crate::web::{Files, WebServer};
 use crate::config::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::geometry::{Point, Rect};
 use crate::gfx::{Canvas, TextRenderer};
@@ -128,6 +129,9 @@ const WAKE_PRESS_GRACE: Duration = Duration::from_secs(2);
 /// never covers the screen mid-stroke.
 const POPUP_AFTER_STILL: Duration = Duration::from_millis(1500);
 
+/// Inside the data directory; holds files still on their way from a computer.
+const UPLOADS_DIR: &str = "uploads";
+
 /// The tablet is locked: the lock screen is up, and the tablet sleeps soon after.
 struct Locked {
     since: Instant,
@@ -168,6 +172,17 @@ pub struct App {
     settings_to_draw: bool,
     /// The pen went down on the clock: lifting it there opens the settings.
     status_pressed: bool,
+    files_page: FilesPage,
+    /// The document opened last; on the screen while the route is one that shows documents.
+    open_document: Option<ItemId>,
+}
+
+/// The page for files from a computer, kept in step with its setting.
+#[derive(Default)]
+struct FilesPage {
+    server: Option<WebServer>,
+    /// The code it was last started with, or tried to be.
+    code: Option<String>,
 }
 
 impl App {
@@ -197,6 +212,8 @@ impl App {
             settings: SettingsPanel::new(),
             settings_to_draw: false,
             status_pressed: false,
+            files_page: FilesPage::default(),
+            open_document: None,
         }
     }
 
@@ -378,6 +395,7 @@ impl App {
     /// Background work between input events (AI replies, pagination progress, prefetch).
     /// Paused while locked, so nothing draws over the lock screen.
     pub fn tick(&mut self) {
+        self.serve_files_page();
         if let Some(locked) = &mut self.locked {
             if locked.drawn && !locked.sleep_requested && locked.since.elapsed() >= SLEEP_AFTER_LOCK {
                 locked.sleep_requested = true;
@@ -410,6 +428,41 @@ impl App {
             Route::NewAgent(_) => Action::None,
         };
         self.apply(action);
+    }
+
+    /// Starts or stops the page for files from a computer as the settings say,
+    /// and answers what it asked for. It works while locked too, until the tablet sleeps.
+    fn serve_files_page(&mut self) {
+        let access = self.settings.settings().files_page.clone();
+        let code = access.as_ref().map(|access| access.code.clone());
+        if code != self.files_page.code {
+            self.files_page = FilesPage { server: None, code };
+            let uploads = crate::config::data_dir().join(UPLOADS_DIR);
+            match access.map(|access| WebServer::start(access, uploads, crate::web::PORT)) {
+                Some(Ok(server)) => self.files_page.server = Some(server),
+                Some(Err(error)) => eprintln!("marginalia: could not serve the files page: {error}"),
+                None => {}
+            }
+        }
+        let Some(server) = &self.files_page.server else { return };
+        if server.is_transferring() {
+            self.last_input = Instant::now();
+        }
+        let Some(asked) = server.asked() else { return };
+        let open = match &self.route {
+            Route::Library(_) | Route::Tablet(_) | Route::NewAgent(_) => None,
+            _ => self.open_document.as_deref(),
+        };
+        let (answer, changed) = Files { store: &self.ctx.store, library: &mut self.ctx.library, open }.answer(asked.request);
+        if changed {
+            self.ctx.save_library();
+            if let Route::Library(view) = &mut self.route {
+                view.forget_missing_folder(&self.ctx.library);
+                self.needs_redraw = true;
+            }
+        }
+        // The browser may have given up waiting; then nobody is listening.
+        let _ = asked.answer.send(answer);
     }
 
     /// Puts up a waiting permission prompt once the pen is still, and takes one
@@ -508,6 +561,7 @@ impl App {
     fn open(&mut self, id: ItemId) {
         let Some(kind) = self.ctx.library.document(&id).map(|d| d.kind.clone()) else { return };
         self.close_current();
+        self.open_document = Some(id.clone());
         let route = match kind {
             DocumentKind::Board => Route::Board(Box::new(BoardView::open(id, &mut self.ctx))),
             DocumentKind::Ebook { .. } | DocumentKind::Pdf { .. } | DocumentKind::AgentReply { .. } => match ReaderView::open(id, &mut self.ctx) {

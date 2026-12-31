@@ -174,11 +174,15 @@ impl LibraryView {
     /// Back at the library after a document: the folder it showed may have gone
     /// (an agent's folder moves to the archive), in which case it shows home.
     pub fn without_missing_folder(mut self, library: &Library) -> Self {
+        self.forget_missing_folder(library);
+        self
+    }
+
+    pub fn forget_missing_folder(&mut self, library: &Library) {
         if self.folder.as_ref().is_some_and(|id| library.folder(id).is_none()) {
             self.folder = None;
             self.page = 0;
         }
-        self
     }
 
     pub fn show_folder(&mut self, id: ItemId) {
@@ -561,11 +565,7 @@ impl LibraryView {
                 match card {
                     Card::Folder(id) => ctx.library.remove_folder(&id),
                     Card::Document(id) => {
-                        if let Some(document) = ctx.library.document(&id) {
-                            agents::delete_reply(document);
-                        }
-                        ctx.library.remove_document(&id);
-                        ctx.store.delete_document_files(&id);
+                        crate::web::delete_document(&ctx.store, &mut ctx.library, &id);
                         self.thumbnails.remove(&id);
                     }
                     Card::Collection(_) => {}

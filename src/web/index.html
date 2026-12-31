@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marginalia files</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --ink: #1b1b19; --soft: #6b6a65; --rule: #dcdad3; --paper: #fbfaf7; --shade: #f0eee8; --mark: #1f5fa8; --bad: #a3261b; }
+  @media (prefers-color-scheme: dark) { :root { --ink: #eceae4; --soft: #a09e97; --rule: #3a3935; --paper: #1a1a18; --shade: #272623; --mark: #84b4ea; --bad: #f08a7e; } }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 28px 20px 120px; }
+  h1 { font: 700 26px/1.2 Georgia, serif; margin: 0; }
+  button, input { font: inherit; color: inherit; background: transparent; border: 1px solid var(--rule); border-radius: 8px; padding: 8px 14px; }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--shade); }
+  button:disabled { opacity: .4; cursor: default; }
+  button.main { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  :focus-visible { outline: 2px solid var(--mark); outline-offset: 2px; }
+  header, .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  header { justify-content: space-between; margin-bottom: 20px; }
+  .bar { margin: 14px 0; }
+  .bar .space { flex: 1; }
+  #search { width: 240px; max-width: 100%; }
+  #trail { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; font-size: 18px; }
+  #trail button { border-color: transparent; padding: 4px 8px; }
+  #trail button:last-of-type { font-weight: 650; }
+  #drop { border: 2px dashed var(--rule); border-radius: 12px; padding: 22px; text-align: center; color: var(--soft); }
+  body.dropping #drop { border-color: var(--mark); color: var(--mark); background: var(--shade); }
+  ul { list-style: none; margin: 0; padding: 0; }
+  #list li { display: grid; grid-template-columns: 28px 1fr 110px 110px; gap: 10px; align-items: center; padding: 9px 6px; border-bottom: 1px solid var(--rule); }
+  #list li.target, #trail button.target { background: var(--shade); outline: 2px solid var(--mark); }
+  #list input { width: 18px; height: 18px; margin: 0; }
+  #list .name { border: 0; padding: 0; text-align: left; overflow-wrap: anywhere; background: none; }
+  #list .folder { font-weight: 650; }
+  #list span { color: var(--soft); font-size: 14px; }
+  .empty { color: var(--soft); padding: 26px 6px; }
+  #uploads li { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 7px 0; font-size: 14px; }
+  #uploads progress { grid-column: 1 / -1; width: 100%; height: 6px; accent-color: var(--mark); }
+  .bad { color: var(--bad); }
+  #say { min-height: 24px; }
+  #login { max-width: 380px; margin: 12vh auto 0; }
+  #code { font-size: 28px; letter-spacing: 6px; width: 100%; text-align: center; margin: 14px 0; }
+  dialog { border: 1px solid var(--rule); border-radius: 12px; background: var(--paper); color: var(--ink); padding: 22px; width: min(440px, 92vw); }
+  dialog::backdrop { background: #0006; }
+  dialog input { width: 100%; }
+  dialog #places { max-height: 46vh; overflow: auto; }
+  dialog #places button { display: block; width: 100%; text-align: left; border-color: transparent; }
+  dialog .bar { justify-content: flex-end; margin-bottom: 0; }
+  @media (max-width: 620px) { #list li { grid-template-columns: 28px 1fr; } #list span { display: none; } }
+</style>
+</head>
+<body>
+<form id="login" hidden>
+  <h1>Marginalia files</h1>
+  <p>Enter the code shown on the tablet. Tap the clock there to see it, under <b>Files from a computer</b>.</p>
+  <input id="code" inputmode="numeric" autocomplete="off" maxlength="7" aria-label="Code">
+  <button class="main">Open</button>
+  <p id="login-problem" class="bad" role="alert"></p>
+</form>
+
+<main id="app" hidden>
+  <header><h1>Marginalia files</h1><input id="search" type="search" placeholder="Search everything" aria-label="Search everything"></header>
+  <div id="drop">Drop PDF or EPUB files, or whole folders, anywhere on this page</div>
+  <ul id="uploads"></ul>
+  <nav id="trail" class="bar" aria-label="Folder"></nav>
+  <div class="bar">
+    <button id="upload" class="main">Choose files…</button>
+    <button id="new-folder">New folder</button>
+    <span class="space"></span>
+    <button id="rename">Rename</button>
+    <button id="move">Move to…</button>
+    <button id="download">Download</button>
+    <button id="delete">Delete</button>
+  </div>
+  <div id="say" role="status"></div>
+  <ul id="list"></ul>
+  <input id="picker" type="file" accept=".pdf,.epub" multiple hidden>
+</main>
+
+<dialog id="dialog"><form method="dialog">
+  <p id="question"></p>
+  <input id="answer" autocomplete="off">
+  <div id="places"></div>
+  <div class="bar"><button value="">Cancel</button><button id="confirm" class="main" value="yes">OK</button></div>
+</form></dialog>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const HOME = null;
+let library = { folders: [], documents: [] };
+let here = HOME;
+let chosen = new Set();
+
+function element(tag, properties = {}, ...children) {
+  const made = Object.assign(document.createElement(tag), properties);
+  made.append(...children);
+  return made;
+}
+
+// ---- talking to the tablet
+
+async function call(method, path, body) {
+  let reply;
+  try {
+    reply = await fetch(path, { method, body: body && JSON.stringify(body), headers: { "X-Marginalia": "1" } });
+  } catch {
+    throw new Error("The tablet can't be reached. Is it awake, with Files from a computer switched on?");
+  }
+  const answer = await reply.json().catch(() => ({}));
+  if (reply.status === 401 && path !== "/api/login") showLogin();
+  if (!reply.ok) throw new Error(answer.error || "The tablet refused that.");
+  return answer;
+}
+
+function say(text, bad = false) {
+  $("say").textContent = text;
+  $("say").className = bad ? "bad" : "";
+}
+
+async function change(body, done) {
+  try {
+    await call("POST", "/api/change", body);
+    chosen.clear();
+    say("");
+    await refresh();
+    if (!$("say").textContent) say(done);
+  } catch (problem) {
+    await refresh();
+    say(problem.message, true);
+  }
+}
+
+async function refresh() {
+  try {
+    library = await call("GET", "/api/library");
+  } catch (problem) {
+    say(problem.message, true);
+    return;
+  }
+  $("login").hidden = true;
+  $("app").hidden = false;
+  if (here && !folder(here)) here = HOME;
+  const known = new Set([...library.folders, ...library.documents].map(item => item.id));
+  chosen = new Set([...chosen].filter(id => known.has(id)));
+  draw();
+}
+
+function showLogin() {
+  $("app").hidden = true;
+  $("login").hidden = false;
+  $("code").focus();
+}
+
+$("login").onsubmit = async event => {
+  event.preventDefault();
+  $("login-problem").textContent = "";
+  try {
+    await call("POST", "/api/login", { code: $("code").value });
+    $("code").value = "";
+    await refresh();
+  } catch (problem) {
+    $("login-problem").textContent = problem.message;
+    $("code").select();
+  }
+};
+
+// ---- showing the library
+
+const folder = id => library.folders.find(f => f.id === id);
+const item = id => folder(id) || library.documents.find(d => d.id === id);
+const isFixed = id => id !== HOME && !!folder(id)?.fixed;
+
+function trailTo(id) {
+  const trail = [];
+  for (let f = folder(id); f; f = folder(f.parent)) trail.unshift(f);
+  return trail;
+}
+
+function open(id) {
+  here = id;
+  chosen.clear();
+  $("search").value = "";
+  say("");
+  draw();
+}
+
+function draw() {
+  const crumbs = [{ id: HOME, name: "My files" }, ...trailTo(here)].flatMap((f, index) => {
+    const button = element("button", { textContent: f.name, onclick: () => open(f.id) });
+    takesItems(button, f.id);
+    return index ? ["›", button] : [button];
+  });
+  $("trail").replaceChildren(...crumbs);
+
+  const words = $("search").value.trim().toLowerCase();
+  const shown = x => words ? x.name.toLowerCase().includes(words) : (x.parent ?? HOME) === here;
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true });
+  const folders = library.folders.filter(shown).sort(byName);
+  const documents = library.documents.filter(shown).sort((a, b) => b.modified - a.modified);
+  $("list").replaceChildren(...folders.map(f => row(f, true)), ...documents.map(d => row(d, false)));
+  if (!folders.length && !documents.length) {
+    $("list").append(element("li", { className: "empty", textContent: words ? "Nothing has that in its name." : "This folder is empty." }));
+  }
+  drawButtons();
+}
+
+function row(x, isFolder) {
+  const box = element("input", { type: "checkbox", checked: chosen.has(x.id), ariaLabel: `Select ${x.name}` });
+  box.onchange = () => { box.checked ? chosen.add(x.id) : chosen.delete(x.id); drawButtons(); };
+  const name = element("button", { className: isFolder ? "name folder" : "name", textContent: isFolder ? `${x.name} ›` : x.name });
+  name.onclick = isFolder ? () => open(x.id) : () => box.click();
+  const date = isFolder ? "" : new Date(x.modified * 1000).toLocaleDateString();
+  const line = element("li", { draggable: !x.fixed }, box, name, element("span", { textContent: isFolder ? "Folder" : x.kind }), element("span", { textContent: date }));
+  line.ondragstart = event => {
+    if (!chosen.has(x.id)) { chosen = new Set([x.id]); }
+    event.dataTransfer.setData(DRAGGED, "yes");
+    event.dataTransfer.effectAllowed = "move";
+  };
+  if (isFolder) takesItems(line, x.id);
+  return line;
+}
+
+function drawButtons() {
+  const items = [...chosen].map(item).filter(Boolean);
+  const free = items.length > 0 && items.every(x => !x.fixed);
+  $("rename").disabled = !(free && items.length === 1);
+  $("move").disabled = $("delete").disabled = !free;
+  $("download").disabled = !(items.length > 0 && items.every(x => x.file));
+  $("upload").disabled = $("new-folder").disabled = isFixed(here);
+  $("delete").textContent = items.length > 1 ? `Delete ${items.length}` : "Delete";
+}
+
+$("search").oninput = draw;
+
+// ---- the buttons
+
+function ask({ question, answer, places, confirm = "OK" }) {
+  $("question").textContent = question;
+  $("answer").hidden = answer === undefined;
+  $("answer").value = answer ?? "";
+  $("confirm").textContent = confirm;
+  $("confirm").hidden = !!places;
+  $("places").replaceChildren(...(places ?? []).map((place, index) => element("button", { value: `place ${index}`, textContent: place.name })));
+  const dialog = $("dialog");
+  dialog.returnValue = "";
+  dialog.showModal();
+  if (answer !== undefined) $("answer").select();
+  return new Promise(resolve => {
+    dialog.onclose = () => {
+      const picked = dialog.returnValue;
+      if (picked.startsWith("place ")) resolve(places[Number(picked.slice(6))]);
+      else resolve(picked === "yes" ? $("answer").value.trim() || true : null);
+    };
+  });
+}
+// Enter in the text box means OK, not the dialog's first button (Cancel).
+$("answer").onkeydown = event => { if (event.key === "Enter") { event.preventDefault(); $("dialog").close("yes"); } };
+
+$("new-folder").onclick = async () => {
+  const name = await ask({ question: "Name of the new folder", answer: "", confirm: "Create" });
+  if (typeof name === "string") change({ action: "folder", name, parent: here }, `Made ${name}.`);
+};
+
+$("rename").onclick = async () => {
+  const x = item([...chosen][0]);
+  const name = await ask({ question: "New name", answer: x.name, confirm: "Rename" });
+  if (typeof name === "string" && name !== x.name) change({ action: "rename", id: x.id, name }, `Renamed to ${name}.`);
+};
+
+$("move").onclick = async () => {
+  const places = [{ id: HOME, name: "My files" }, ...library.folders.filter(f => !f.fixed && !trailTo(f.id).some(up => chosen.has(up.id)))
+    .map(f => ({ id: f.id, name: trailTo(f.id).map(up => up.name).join(" › ") })).sort((a, b) => a.name.localeCompare(b.name))];
+  const place = await ask({ question: `Move ${counted(chosen.size)} to`, places });
+  if (place) move(place.id);
+};
+
+function move(target) {
+  change({ action: "move", ids: [...chosen], folder: target }, `Moved ${counted(chosen.size)} to ${target === HOME ? "My files" : folder(target).name}.`);
+}
+
+$("delete").onclick = async () => {
+  const items = [...chosen].map(item);
+  const what = items.length === 1 ? `“${items[0].name}”` : `these ${items.length} items`;
+  const folders = items.some(x => folder(x.id)) ? " What is inside a deleted folder moves up one level." : "";
+  const question = `Delete ${what} from the tablet? Handwriting on it goes too, and this can't be undone.${folders}`;
+  if (await ask({ question, confirm: "Delete" })) change({ action: "delete", ids: items.map(x => x.id) }, `Deleted ${what}.`);
+};
+
+$("download").onclick = async () => {
+  for (const id of chosen) {
+    element("a", { href: `/api/file?id=${encodeURIComponent(id)}`, download: "" }).click();
+    await new Promise(resolve => setTimeout(resolve, 400)); // browsers drop downloads started all at once
+  }
+};
+
+const counted = count => count === 1 ? "1 item" : `${count} items`;
+
+// ---- dragging: files in from the computer, and items here onto folders
+
+const DRAGGED = "application/x-marginalia";
+const has = (event, type) => [...event.dataTransfer.types].includes(type);
+
+function takesItems(target, id) {
+  if (isFixed(id)) return;
+  let inside = 0;
+  const takes = event => has(event, DRAGGED) || has(event, "Files");
+  target.ondragenter = event => { if (takes(event)) { inside++; target.classList.add("target"); } };
+  target.ondragleave = event => { if (takes(event) && --inside <= 0) { inside = 0; target.classList.remove("target"); } };
+  target.ondrop = event => {
+    if (!takes(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    inside = 0;
+    target.classList.remove("target");
+    document.body.classList.remove("dropping");
+    if (has(event, "Files")) return takeFiles(event, id);
+    if (!chosen.has(id)) move(id);
+  };
+}
+
+document.ondragover = event => {
+  if (has(event, "Files")) document.body.classList.add("dropping");
+  if (has(event, "Files") || has(event, DRAGGED)) event.preventDefault();
+};
+document.ondragleave = event => { if (!event.relatedTarget) document.body.classList.remove("dropping"); };
+document.ondrop = event => {
+  if (!has(event, "Files")) return;
+  event.preventDefault();
+  document.body.classList.remove("dropping");
+  if (isFixed(here)) return say(`Files can't be put in ${folder(here).name}. Open another folder first.`, true);
+  takeFiles(event, here);
+};
+
+async function takeFiles(event, target) {
+  if ($("app").hidden) return;
+  // The entries must be taken before anything is awaited; the browser empties the list then.
+  const entries = [...event.dataTransfer.items].map(x => x.webkitGetAsEntry?.()).filter(Boolean);
+  const loose = [...event.dataTransfer.files];
+  const files = entries.length ? (await Promise.all(entries.map(entry => within(entry, "")))).flat() : loose.map(file => ({ file, path: "" }));
+  send(files, target);
+}
+
+/** Every file in a dropped file or folder, with the folders it was in. */
+async function within(entry, path) {
+  if (entry.isFile) return [{ file: await new Promise((resolve, reject) => entry.file(resolve, reject)), path }];
+  const reader = entry.createReader();
+  const inside = [];
+  for (;;) {
+    // Handed over a hundred or so at a time.
+    const some = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+    if (!some.length) break;
+    inside.push(...some);
+  }
+  return (await Promise.all(inside.map(x => within(x, `${path}${entry.name}/`)))).flat();
+}
+
+$("upload").onclick = () => $("picker").click();
+$("picker").onchange = () => {
+  send([...$("picker").files].map(file => ({ file, path: "" })), here);
+  $("picker").value = "";
+};
+
+let sending = Promise.resolve();
+
+function send(files, target) {
+  const readable = files.filter(({ file }) => /\.(pdf|epub)$/i.test(file.name));
+  const skipped = files.filter(x => !readable.includes(x)).map(({ file }) => file.name).filter(name => !name.startsWith("."));
+  say(skipped.length ? `Skipped ${skipped.slice(0, 3).join(", ")}${skipped.length > 3 ? ` and ${skipped.length - 3} more` : ""}: the tablet reads PDF and EPUB files.` : "", true);
+  // One after the other, which the tablet's Wi-Fi handles better than all at once.
+  for (const { file, path } of readable) {
+    const bar = element("progress", { max: file.size || 1, value: 0 });
+    const state = element("span", { textContent: "Waiting" });
+    const line = element("li", {}, element("span", { textContent: path + file.name }), state, bar);
+    $("uploads").append(line);
+    sending = sending.then(() => sendOne(file, path, target, bar, state, line));
+  }
+  if (readable.length) sending = sending.then(refresh);
+}
+
+function sendOne(file, path, target, bar, state, line) {
+  return new Promise(resolve => {
+    const request = new XMLHttpRequest(); // fetch can't report how far an upload is
+    const where = new URLSearchParams({ name: file.name, path, folder: target ?? "" }).toString().replaceAll("+", "%20");
+    request.open("PUT", `/api/file?${where}`);
+    request.setRequestHeader("X-Marginalia", "1");
+    request.upload.onprogress = event => {
+      bar.value = event.loaded;
+      state.textContent = event.loaded < event.total ? `${Math.floor(100 * event.loaded / event.total)}%` : "Finishing";
+    };
+    const finish = problem => {
+      bar.remove();
+      state.textContent = problem || "On the tablet";
+      state.className = problem ? "bad" : "";
+      if (!problem) setTimeout(() => line.remove(), 4000);
+      resolve();
+    };
+    request.onload = () => {
+      if (request.status === 200) return finish();
+      if (request.status === 401) showLogin();
+      let problem;
+      try { problem = JSON.parse(request.responseText).error; } catch { /* no reason given */ }
+      finish(problem || "The tablet refused it");
+    };
+    request.onerror = () => finish("The connection broke; try again");
+    request.send(file);
+  });
+}
+
+// Something may have changed on the tablet meanwhile.
+window.onfocus = () => { if (!$("app").hidden && !$("dialog").open) refresh(); };
+refresh();
+</script>
+</body>
+</html>

@@ -165,6 +165,19 @@ labels. The EPUB lands in the local library and on the tablet under "Web article
 Marginalia picks it up within a few seconds. Charts drawn by JavaScript into a `<canvas>` or
 embedded through an iframe can't be captured, since nothing runs the page's scripts.
 
+## Files from a computer
+
+Tap the clock, switch on **Files from a computer**, and open the address it shows in any computer's
+browser (same Wi-Fi, USB, or `http://<tablet's Tailscale name>:8080`). Enter the code once per browser.
+
+- Drop PDFs, EPUBs or whole folders on the page; dropped folders are recreated on the tablet.
+- Make folders, rename, move (drag onto a folder), download and delete. Notebooks can't be downloaded.
+- The stock app's books, agents' replies and their folders are shown but can't be changed.
+- Switching it off and on makes a new code and shuts out browsers let in before. The page is plain
+  HTTP, so on a network you don't trust use it over Tailscale or USB.
+
+The server is `src/web/`; it hands every library change to the app's own loop (`Files::answer`).
+
 ## On the tablet (firmware 3.29)
 
 Marginalia draws through reMarkable's own Qt e-ink plugin, so it needs firmware with the

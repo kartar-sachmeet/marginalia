@@ -1,6 +1,7 @@
 //! The settings panel, opened by tapping the clock and battery at the top of
 //! any screen: Wi-Fi (on/off, networks, joining one with a password typed on
-//! an on-screen keyboard), how soon the tablet sleeps, which AI answers, and the battery,
+//! an on-screen keyboard), how soon the tablet sleeps, which AI answers,
+//! whether a computer may send files (and the address and code for that), and the battery,
 //! storage, Tailscale and software details the stock app's settings show.
 //!
 //! Like the permission popups it sits over whatever is open; ✕ or a tap
@@ -47,6 +48,9 @@ const HIDDEN_CHARACTER: &str = "•";
 const TITLE: &str = "Settings";
 const WIFI_LABEL: &str = "Wi-Fi";
 const SLEEP_LABEL: &str = "Sleep after";
+const FILES_LABEL: &str = "Files from a computer";
+const FILES_OFF_NOTE: &str = "Turn on to drop files here from any computer's browser";
+const USB_ADDRESS: &str = "10.11.99.1";
 const AI_LABEL: &str = "AI notes use";
 const SCAN_LABEL: &str = "Scan";
 const SCANNING_LABEL: &str = "Looking for networks…";
@@ -71,6 +75,7 @@ enum Target {
     Network(usize),
     Sleep(usize),
     Ai(usize),
+    FilesToggle,
     ShowPassword,
     Join,
     Cancel,
@@ -174,6 +179,21 @@ impl SettingsPanel {
         self.read_ai_choices();
     }
 
+    /// Each time it is switched on it gets a new code, which shuts out browsers let in before.
+    fn toggle_files_page(&mut self) {
+        self.settings.files_page = match self.settings.files_page {
+            Some(_) => None,
+            None => match crate::web::Access::new() {
+                Ok(access) => Some(access),
+                Err(error) => {
+                    eprintln!("marginalia: could not make a code for the files page: {error}");
+                    None
+                }
+            },
+        };
+        self.settings.save();
+    }
+
     /// The password page for `ssid`, as tapping a new secured network opens it.
     pub fn show_password_page(&mut self, ssid: &str) {
         self.page = Page::Password { ssid: ssid.to_owned() };
@@ -249,6 +269,11 @@ impl SettingsPanel {
         for (rect, &choice) in layout.ai_choices.iter().zip(&self.ai_choices) {
             text_button(canvas, text, *rect, choice.display_name(), self.ai == Some(choice));
         }
+        text.draw_label(canvas, Face::SansBold, UI_FONT_PX, layout.files_label, FILES_LABEL, Gray::BLACK, Align::Left);
+        let files_on = self.settings.files_page.is_some();
+        text_button(canvas, text, layout.files_toggle, if files_on { "On" } else { "Off" }, files_on);
+        let note = self.settings.files_page.as_ref().map_or(FILES_OFF_NOTE.to_owned(), |access| files_note(access, &wifi.connection));
+        text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, layout.files_note, &note, if files_on { Gray::BLACK } else { Gray::DARK }, Align::Left);
         let details = [("Battery", &self.info.battery), ("Storage", &self.info.storage), ("Tailscale", &self.info.tailscale), ("Software", &self.info.software)];
         for (row, (label, value)) in layout.details.iter().zip(details) {
             let label_rect = Rect::new(row.x, row.y, INFO_LABEL_WIDTH, row.h);
@@ -338,6 +363,10 @@ impl SettingsPanel {
                 self.settings.save();
                 SettingsInput::Repaint
             }
+            Target::FilesToggle => {
+                self.toggle_files_page();
+                SettingsInput::Repaint
+            }
             Target::Ai(index) => {
                 self.choose_ai(index);
                 SettingsInput::Repaint
@@ -399,6 +428,9 @@ impl SettingsPanel {
                 if let Some(index) = layout.networks.iter().position(|row| row.contains(pos)) {
                     return Target::Network(index);
                 }
+                if layout.files_toggle.contains(pos) {
+                    return Target::FilesToggle;
+                }
                 if let Some(index) = layout.ai_choices.iter().take(self.ai_choices.len()).position(|rect| rect.contains(pos)) {
                     return Target::Ai(index);
                 }
@@ -411,6 +443,16 @@ impl SettingsPanel {
             }
         }
     }
+}
+
+/// "Open 192.168.1.23:8080 in a browser · code 123 456"; the address over the cable without Wi-Fi.
+fn files_note(access: &crate::web::Access, connection: &Connection) -> String {
+    let address = match connection {
+        Connection::Connected { address: Some(address), .. } => address,
+        _ => USB_ADDRESS,
+    };
+    let (first, second) = access.code.split_at(access.code.len() / 2);
+    format!("Open http://{address}:{} in a browser  ·  code {first} {second}", crate::web::PORT)
 }
 
 fn describe(connection: &Connection) -> String {
@@ -485,6 +527,9 @@ struct MainLayout {
     sleep_choices: Vec<Rect>,
     ai_label: Rect,
     ai_choices: Vec<Rect>,
+    files_label: Rect,
+    files_toggle: Rect,
+    files_note: Rect,
     details: Vec<Rect>,
 }
 
@@ -524,6 +569,11 @@ fn main_layout() -> MainLayout {
     y += LINE_HEIGHT;
     let ai_choices = choice_row(provider::PLANS.len() + 1, y);
     y += ROW_HEIGHT + GAP * 2.0;
+    let files_label = Rect::new(x, y, width - SMALL_BUTTON_WIDTH - GAP, ROW_HEIGHT);
+    let files_toggle = Rect::new(x + width - SMALL_BUTTON_WIDTH, y, SMALL_BUTTON_WIDTH, ROW_HEIGHT);
+    y += ROW_HEIGHT;
+    let files_note = Rect::new(x, y, width, LINE_HEIGHT);
+    y += LINE_HEIGHT + GAP;
     let details = (0..DETAIL_ROWS)
         .map(|_| {
             let row = Rect::new(x, y, width, INFO_ROW_HEIGHT);
@@ -532,7 +582,7 @@ fn main_layout() -> MainLayout {
         })
         .collect();
     y += PADDING;
-    MainLayout { card: Rect::new(card_x(), CARD_TOP, CARD_WIDTH, y - CARD_TOP), wifi_label, wifi_toggle, scan, wifi_status, networks, problem, sleep_label, sleep_choices, ai_label, ai_choices, details }
+    MainLayout { card: Rect::new(card_x(), CARD_TOP, CARD_WIDTH, y - CARD_TOP), wifi_label, wifi_toggle, scan, wifi_status, networks, problem, sleep_label, sleep_choices, ai_label, ai_choices, files_label, files_toggle, files_note, details }
 }
 
 struct PasswordLayout {

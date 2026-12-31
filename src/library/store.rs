@@ -141,6 +141,11 @@ impl Store {
         loose + add_books(articles, library, Some(folder))
     }
 
+    /// Where EPUBs and PDFs of Marginalia's own are kept.
+    pub fn books_dir(&self) -> PathBuf {
+        self.root.join(BOOKS_DIR)
+    }
+
     /// Where `--clip` saves web articles.
     pub fn articles_dir(&self) -> PathBuf {
         self.root.join(BOOKS_DIR).join(ARTICLES_DIR)

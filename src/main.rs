@@ -22,6 +22,7 @@ mod reader;
 mod screenshots;
 mod system_info;
 mod ui;
+mod web;
 mod wifi;
 
 use anyhow::Context;
