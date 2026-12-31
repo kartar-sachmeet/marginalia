@@ -19,7 +19,7 @@ use crate::library::agents;
 use crate::library::covers::Covers;
 use crate::library::{DocumentKind, DocumentMeta, ItemId, Library, NotebookContent, Template};
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -66,6 +66,13 @@ const CREATE_AGENT: usize = 4;
 
 const END_AGENT_LABEL: &str = "End agent";
 const ENDING_LABEL: &str = "Ending…";
+const RUNNING_LABEL: &str = "Running";
+const DOT_COUNT: usize = 3;
+const DOT_SIZE: f32 = 14.0;
+const DOT_SPACING: f32 = 24.0;
+/// How often each card's dots move on, and the least time between any two repaints.
+const DOTS_STEP: Duration = Duration::from_millis(1000);
+const DOTS_MIN_STEP: Duration = Duration::from_millis(400);
 
 const GRID_COLUMNS: usize = 4;
 const GRID_ROWS: usize = 3;
@@ -112,11 +119,56 @@ pub struct LibraryView {
     covers: Covers,
     /// Latest replies of agents asked to end, until they move to the archive.
     ending: HashSet<ItemId>,
+    running: RunningDots,
+}
+
+/// The dots on the cards of agents at work. Each step repaints one card's dots
+/// only: a bigger area would make the e-ink screen flicker.
+struct RunningDots {
+    /// Where the shown cards have their dots, and which dot is filled.
+    cards: Vec<(Rect, usize)>,
+    next: usize,
+    stepped: Instant,
+}
+
+impl RunningDots {
+    fn new() -> Self {
+        Self { cards: Vec::new(), next: 0, stepped: Instant::now() }
+    }
+
+    fn add(&mut self, canvas: &mut Canvas, area: Rect) {
+        draw_dots(canvas, area, 0);
+        self.cards.push((area, 0));
+    }
+
+    /// Moves the next card's dots on when it's time; true if it did.
+    fn step(&mut self, canvas: &mut Canvas) -> bool {
+        let Some(count) = std::num::NonZeroUsize::new(self.cards.len()) else { return false };
+        let wait = (DOTS_STEP / count.get() as u32).max(DOTS_MIN_STEP);
+        if self.stepped.elapsed() < wait {
+            return false;
+        }
+        self.stepped = Instant::now();
+        self.next = (self.next + 1) % count;
+        let (area, filled) = &mut self.cards[self.next];
+        *filled = (*filled + 1) % DOT_COUNT;
+        draw_dots(canvas, *area, *filled);
+        canvas.mark_dirty(*area);
+        true
+    }
+}
+
+fn draw_dots(canvas: &mut Canvas, area: Rect, filled: usize) {
+    canvas.fill_rect(area, Gray::WHITE);
+    for dot in 0..DOT_COUNT {
+        let rect = Rect::new(area.x + dot as f32 * DOT_SPACING, area.center().y - DOT_SIZE / 2.0, DOT_SIZE, DOT_SIZE);
+        canvas.fill_rounded_rect(rect, DOT_SIZE / 2.0, if dot == filled { Gray::BLACK } else { Gray::LIGHT });
+    }
 }
 
 impl LibraryView {
     pub fn new() -> Self {
-        Self { drawer_open: false, section: Section::MyFiles, folder: None, page: 0, menu: None, press: None, thumbnails: HashMap::new(), covers: Covers::new(config::covers_dir()), ending: HashSet::new() }
+        Self { drawer_open: false, section: Section::MyFiles, folder: None, page: 0, menu: None, press: None, thumbnails: HashMap::new(), covers: Covers::new(config::covers_dir()), ending: HashSet::new(), running: RunningDots::new() }
     }
 
     /// Back at the library after a document: the folder it showed may have gone
@@ -464,9 +516,13 @@ impl LibraryView {
         }
     }
 
-    pub fn tick(&mut self) -> Action {
+    pub fn tick(&mut self, canvas: &mut Canvas) -> Action {
         if self.covers.poll() {
             return Action::Redraw;
+        }
+        let covered = self.drawer_open || self.menu.is_some();
+        if !covered && self.press.is_none() && self.running.step(canvas) {
+            return Action::Painted;
         }
         let Some((_, started, Some(card))) = &self.press else { return Action::None };
         if started.elapsed().as_millis() < LONG_PRESS_MS {
@@ -572,6 +628,7 @@ impl LibraryView {
 
     pub fn draw(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
         canvas.clear(Gray::WHITE);
+        self.running.cards.clear();
         self.draw_top_bar(canvas, ctx);
         self.draw_grid(canvas, ctx);
         if self.drawer_open {
@@ -699,7 +756,14 @@ impl LibraryView {
                     None => title_rect,
                 };
                 let ending = self.ending.contains(id) && agents::working_agent(&ctx.library, id, &config::agents_dir()).is_some();
-                let status = if ending { ENDING_LABEL.to_owned() } else { describe(&doc) };
+                // Notes still on their way matter more than the agent being busy with something else.
+                let notes_waiting = doc.feedback.is_some_and(|sent| sent.delivered_at.is_none());
+                let running = !ending && !notes_waiting && doc.agent.as_ref().is_some_and(|agent| agent.working);
+                let status = match (ending, running) {
+                    (true, _) => ENDING_LABEL.to_owned(),
+                    (_, true) => RUNNING_LABEL.to_owned(),
+                    _ => describe(&doc),
+                };
                 let title = format!("{star}{}", doc.name);
                 let subtitle_rect = if doc.agent.is_some() && ctx.text.width(Face::SansBold, UI_FONT_PX, &title) > title_rect.w {
                     let bottom = draw_long_title(canvas, &mut ctx.text, title_rect, &title);
@@ -708,7 +772,12 @@ impl LibraryView {
                     ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title_rect, &title, Gray::BLACK, Align::Left);
                     subtitle_rect
                 };
-                ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, subtitle_rect, &status, Gray::MID, Align::Left);
+                let status_colour = if running { Gray::BLACK } else { Gray::MID };
+                ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, subtitle_rect, &status, status_colour, Align::Left);
+                if running {
+                    let x = subtitle_rect.x + ctx.text.width(Face::SansRegular, SMALL_FONT_PX, &status) + DOT_SIZE;
+                    self.running.add(canvas, Rect::new(x, subtitle_rect.center().y - DOT_SPACING / 2.0, DOT_COUNT as f32 * DOT_SPACING, DOT_SPACING));
+                }
                 if doc.unread {
                     draw_badge(canvas, &mut ctx.text, Rect::new(preview.x, preview.y, preview.w, BADGE_HEIGHT + 2.0 * BADGE_INSET), NEW_BADGE_LABEL);
                 }
@@ -864,5 +933,25 @@ fn describe(doc: &DocumentMeta) -> String {
     match doc.reading_progress {
         Some(progress) => format!("Page {} of {} · {when}", progress.page, progress.pages),
         None => format!("{} · {when}", doc.kind.label()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_dots_move_on_and_repaint_only_their_own_card() {
+        let mut canvas = Canvas::new(400, 200);
+        let mut dots = RunningDots::new();
+        let areas = [Rect::new(10.0, 10.0, 72.0, 24.0), Rect::new(10.0, 110.0, 72.0, 24.0)];
+        areas.into_iter().for_each(|area| dots.add(&mut canvas, area));
+        canvas.take_dirty();
+        assert!(!dots.step(&mut canvas), "not yet time");
+        dots.stepped = Instant::now() - DOTS_STEP;
+        assert!(dots.step(&mut canvas));
+        assert_eq!(dots.cards.iter().map(|(_, filled)| *filled).collect::<Vec<_>>(), [0, 1]);
+        let painted = canvas.take_dirty().expect("something was painted");
+        assert!(painted.y >= areas[1].y - 2.0 && painted.bottom() <= areas[1].bottom() + 2.0, "{painted:?}");
     }
 }

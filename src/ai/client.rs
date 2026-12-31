@@ -8,9 +8,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// Requests with thinking can take a while; the tablet waits patiently.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
-/// Thinking counts towards this too. As high as every supported service allows.
-pub const MAX_OUTPUT_TOKENS: u32 = 64_000;
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// How hard the model should think; only services with an effort setting use it.
 #[derive(Debug, Clone, Copy)]

@@ -1,7 +1,7 @@
 //! Claude Messages API. There is no official Rust SDK, so this follows the
 //! documented HTTP shape directly.
 
-use crate::ai::client::{parse_reply, HttpRequest, Part, Prompt, MAX_OUTPUT_TOKENS};
+use crate::ai::client::{parse_reply, HttpRequest, Part, Prompt};
 use crate::ai::provider::Settings;
 use serde_json::{json, Value};
 
@@ -23,7 +23,7 @@ fn content_block(part: &Part) -> Value {
 pub fn request(settings: &Settings, prompt: &Prompt) -> HttpRequest {
     let body = json!({
         "model": settings.model,
-        "max_tokens": MAX_OUTPUT_TOKENS,
+        "max_tokens": settings.provider.max_output_tokens(),
         "system": prompt.system,
         "fallbacks": "default",
         "output_config": {

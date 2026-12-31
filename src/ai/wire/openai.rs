@@ -1,7 +1,7 @@
 //! OpenAI Chat Completions, used for ChatGPT and for OpenRouter (which speaks
 //! the same format).
 
-use crate::ai::client::{parse_reply, HttpRequest, Part, Prompt, MAX_OUTPUT_TOKENS};
+use crate::ai::client::{parse_reply, HttpRequest, Part, Prompt};
 use crate::ai::provider::{Provider, Settings};
 use serde_json::{json, Value};
 
@@ -34,13 +34,13 @@ pub fn request(settings: &Settings, prompt: &Prompt) -> HttpRequest {
         }
     });
     let url = if settings.provider == Provider::OpenRouter {
-        body["max_tokens"] = json!(MAX_OUTPUT_TOKENS);
+        body["max_tokens"] = json!(settings.provider.max_output_tokens());
         // Route only to models that honour the JSON schema.
         body["provider"] = json!({ "require_parameters": true });
         OPENROUTER_URL
     } else {
         // OpenAI's reasoning models accept only this name for the output limit.
-        body["max_completion_tokens"] = json!(MAX_OUTPUT_TOKENS);
+        body["max_completion_tokens"] = json!(settings.provider.max_output_tokens());
         OPENAI_URL
     };
     HttpRequest { url: url.into(), headers: vec![("authorization", format!("Bearer {}", settings.api_key))], body }

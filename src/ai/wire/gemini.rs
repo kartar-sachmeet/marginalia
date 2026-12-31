@@ -1,6 +1,6 @@
 //! Gemini `generateContent`.
 
-use crate::ai::client::{parse_reply, HttpRequest, Part, Prompt, MAX_OUTPUT_TOKENS};
+use crate::ai::client::{parse_reply, HttpRequest, Part, Prompt};
 use crate::ai::provider::Settings;
 use serde_json::{json, Value};
 
@@ -24,7 +24,7 @@ pub fn request(settings: &Settings, prompt: &Prompt) -> HttpRequest {
         "generationConfig": {
             "responseMimeType": "application/json",
             "responseJsonSchema": prompt.schema,
-            "maxOutputTokens": MAX_OUTPUT_TOKENS
+            "maxOutputTokens": settings.provider.max_output_tokens()
         }
     });
     HttpRequest { url: format!("{API_BASE}/{model}:generateContent"), headers: vec![("x-goog-api-key", settings.api_key.clone())], body }

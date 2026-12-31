@@ -401,7 +401,8 @@ impl App {
             return; // the screen under a prompt waits
         }
         let action = match &mut self.route {
-            Route::Library(view) => view.tick(),
+            Route::Library(_) if self.menu_open => Action::None, // it would draw over the menu
+            Route::Library(view) => view.tick(&mut self.canvas),
             Route::Notebook(view) => view.tick(&mut self.ctx),
             Route::Reader(view) => view.tick(&mut self.canvas, &mut self.ctx),
             Route::Tablet(view) => view.tick(),

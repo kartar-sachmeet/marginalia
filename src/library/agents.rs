@@ -34,6 +34,7 @@ const FILES_FOLDER_NAME: &str = "Files";
 /// Between an agent's name and what a document is, where several agents' share a folder.
 const NAME_SEPARATOR: &str = " · ";
 const ENDED_STATE: &str = "ended";
+const WORKING_STATUS: &str = "working";
 /// Helpers of helpers nest; this bounds the walk up should the hub ever write a loop.
 const MAX_TEAM_DEPTH: usize = 16;
 const REPLY_EXTENSION: &str = "pdf";
@@ -56,6 +57,8 @@ struct Agent {
     parent: Option<String>,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    status: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -135,12 +138,12 @@ pub fn sync(library: &mut Library, dir: &Path) -> usize {
 }
 
 /// Where every folder and document sits and what its card says (unread, notes
-/// handed to the agent), to tell whether a sync changed anything on screen.
-fn layout(library: &Library) -> Vec<(ItemId, String, Option<ItemId>, bool, bool)> {
-    let folders = library.folders.iter().map(|f| (f.id.clone(), f.name.clone(), f.parent.clone(), false, false));
+/// handed to the agent, the agent at work), to tell whether a sync changed anything on screen.
+fn layout(library: &Library) -> Vec<(ItemId, String, Option<ItemId>, [bool; 3])> {
+    let folders = library.folders.iter().map(|f| (f.id.clone(), f.name.clone(), f.parent.clone(), [false; 3]));
     let documents = library.documents.iter().map(|d| {
         let delivered = d.feedback.is_some_and(|sent| sent.delivered_at.is_some());
-        (d.id.clone(), d.name.clone(), d.parent.clone(), d.unread, delivered)
+        (d.id.clone(), d.name.clone(), d.parent.clone(), [d.unread, delivered, d.agent.as_ref().is_some_and(|agent| agent.working)])
     });
     folders.chain(documents).collect()
 }
@@ -156,12 +159,13 @@ fn arrange(library: &mut Library, dir: &Path) -> usize {
     let mut added = 0;
     for agent in agents.values() {
         let agent_dir = dir.join(&agent.key);
-        let tag = AgentTag { name: agent_label(&agents, &agent.key), tool: agent.agent.clone() };
+        let tag = AgentTag { name: agent_label(&agents, &agent.key), tool: agent.agent.clone(), working: false };
         let replies = documents_in(&agent_dir.join(REPLIES_DIR));
         let latest = replies.last().map(|(file, _)| file_stem(file));
-        let working = !is_archived(&agents, &agent.key);
+        let live = !is_archived(&agents, &agent.key);
+        let latest_tag = AgentTag { working: live && agent.status == WORKING_STATUS, ..tag.clone() };
         for (file, details) in &replies {
-            let current = working && latest.as_deref() == Some(file_stem(file).as_str());
+            let current = live && latest.as_deref() == Some(file_stem(file).as_str());
             let (id, is_new) = find_or_create(library, file, details, current);
             added += usize::from(is_new);
             note_receipt(library, &id, file);
@@ -170,10 +174,10 @@ fn arrange(library: &mut Library, dir: &Path) -> usize {
             } else {
                 (folders.archive(library), name_under_agent(&tag, file, details))
             };
-            place(library, &id, folder, &name, &tag, current);
+            place(library, &id, folder, &name, if current { &latest_tag } else { &tag }, current);
         }
         for reply_files in subfolders(&agent_dir.join(FILES_DIR)) {
-            let current = working && latest.as_deref() == reply_files.file_name().and_then(|name| name.to_str());
+            let current = live && latest.as_deref() == reply_files.file_name().and_then(|name| name.to_str());
             for (file, details) in documents_in(&reply_files) {
                 let (id, _) = find_or_create(library, &file, &details, false);
                 note_receipt(library, &id, &file);
@@ -440,6 +444,11 @@ mod tests {
         assert_eq!(working_agent(&library, &latest, &dir).as_deref(), Some("box-t1-1"));
         assert_eq!(working_agent(&library, &old, &dir), None);
 
+        std::fs::write(dir.join("box-t1-1/agent.json"), r#"{"key":"box-t1-1","name":"Site","agent":"codex","state":"live","status":"working"}"#).unwrap();
+        assert_eq!(sync(&mut library, &dir), 1, "its card changes when the agent gets to work");
+        let working = |library: &Library, id: &str| library.document(id).unwrap().agent.as_ref().unwrap().working;
+        assert!(working(&library, &latest) && !working(&library, &old));
+
         delete_reply(library.document(&old).unwrap());
         sync(&mut library, &dir);
         assert!(id_of(&library, "-a").is_none() && id_of(&library, "-b").is_some());
@@ -483,7 +492,7 @@ mod tests {
         assert_eq!(path_of(&library, "Helper · sub · Sub done"), "Agents/Archive", "a quit agent's helpers go with it");
         assert_eq!(library.folders.len(), 3, "only Agents, Files and Archive");
         let paper = library.documents.iter().find(|d| d.name == "paper").unwrap();
-        assert_eq!(paper.agent, Some(AgentTag { name: "paper".into(), tool: "antigravity".into() }));
+        assert_eq!(paper.agent, Some(AgentTag { name: "paper".into(), tool: "antigravity".into(), working: false }));
 
         let root = library.folders.iter().find(|f| f.stock_id.as_deref() == Some(ROOT_ID)).unwrap().id.clone();
         assert_eq!(unread_in(&library, &root), 2, "only working agents' latest replies arrive unread");

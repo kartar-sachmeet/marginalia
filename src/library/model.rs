@@ -125,6 +125,9 @@ pub struct AgentTag {
     pub name: String,
     /// The coding tool: "claude-code", "codex", "antigravity", "grok".
     pub tool: String,
+    /// Set on an agent's latest reply while it is busy with its next one.
+    #[serde(default)]
+    pub working: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

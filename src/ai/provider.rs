@@ -81,6 +81,15 @@ impl Provider {
         }
     }
 
+    /// The longest answer its models can give, thinking included. The plans' own
+    /// tools set theirs (for Claude, the hub does).
+    pub fn max_output_tokens(self) -> u32 {
+        match self {
+            Provider::Gemini | Provider::OpenRouter => 65_536,
+            _ => 128_000,
+        }
+    }
+
     /// Used when the config names no model. Gemini's and OpenRouter's are
     /// aliases that follow their current recommended model; so is "opus", and
     /// an empty name leaves the choice to the plan's own tool.

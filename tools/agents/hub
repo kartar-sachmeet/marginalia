@@ -175,7 +175,9 @@ AI_KIND = "ai"
 AI_WORK_DIR = HUB_DIR / "ai"
 AI_REPLIES_DIR = INBOX_DIR / "ai-replies"
 # The tablet stops waiting then too.
-AI_TIMEOUT_SECONDS = 900
+AI_TIMEOUT_SECONDS = 1800
+# The longest answer Claude's models can give, thinking included.
+CLAUDE_MAX_OUTPUT_TOKENS = "128000"
 AI_REPLY_KEEP_SECONDS = 3600
 AI_PROBLEM_CHARS = 300
 # With one of these set, a tool would bill the key instead of using the plan.
@@ -241,6 +243,8 @@ TITLE_CHARS = 70
 MARKDOWN_MARKS = re.compile(r"^#+\s*|[*_`>]|\[([^\]]*)\]\([^)]*\)")
 # Terminal titles that only say who and where the shell is: "user@host: ~/dir".
 PROJECT_SEPARATOR = " | "
+# Codex turns a braille spinner in front of its title while it works.
+SPINNER = re.compile(r"^[\u2800-\u28ff\s]+")
 SHELL_TITLE = re.compile(r"^\S+@\S+")
 # Wrappers the agent's harness puts around pasted text.
 HARNESS_TAGS = re.compile(r"</?pasted_content[^>]*>")
@@ -383,7 +387,7 @@ def reply_file_name(reply):
 def agent_title(terminal, details):
     """What the agent says it is working on ("Vimarsha audiobook app launch"), or
     None while it has only a shell's or its tool's own title."""
-    title = (details.get("title") or "").strip()
+    title = SPINNER.sub("", details.get("title") or "").strip()
     status = details.get("status")
     if SHELL_TITLE.match(title) and isinstance(status, dict) and status.get("state") == WORKING_STATUS:
         # Antigravity puts it here while it works; afterwards this is its reply or a question.
@@ -1331,6 +1335,7 @@ def make_folder(path):
 def run_plan_tool(command, folder, question):
     """What the tool printed. It runs in an empty folder, on the plan it's signed in to."""
     environment = {name: value for name, value in os.environ.items() if name not in API_KEY_VARIABLES}
+    environment["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = CLAUDE_MAX_OUTPUT_TOKENS
     result = subprocess.run(command, input=question, cwd=folder, env=environment, capture_output=True, text=True, timeout=AI_TIMEOUT_SECONDS)
     if result.returncode != 0 and not result.stdout.strip():
         problem = result.stderr.strip().splitlines()
