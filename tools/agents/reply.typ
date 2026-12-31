@@ -53,6 +53,14 @@
 
 #cmarker.render(read("reply.md"))
 
+// A reply taken from the agent's screen holds several turns: the owner's last
+// prompt starts a page, and the tablet opens there.
+#if meta.has_last_turn [
+  #pagebreak(weak: true)
+  #context [#metadata(here().page()) <last-prompt>]
+  #cmarker.render(read("last-turn.md"))
+]
+
 #if meta.files.len() > 0 [
   #v(10pt)
   #line(length: 100%, stroke: 0.5pt + luma(170))

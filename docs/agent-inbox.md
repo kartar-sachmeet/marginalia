@@ -23,7 +23,8 @@ pen, and send back. The agent continues from your handwritten feedback.
 | Busy agent | Feedback is queued and delivered when the agent's turn ends. The tablet shows "queued" until then. |
 | Offline | Feedback waits on the tablet as "not sent yet" and goes out the next time it reaches zenbox. |
 | Questions | Open `herdr-world ask` questions show at the top of the agent's folder: options as big buttons, free-form answers handwritten and sent as an image. Tool-permission prompts stay on the PC. |
-| New tasks | v1 includes a **New task** page: write the task by hand, pick zenbox or the Mac, a project folder and the agent (Claude, Codex, Antigravity, Grok). |
+| New tasks | v1 includes a **New task** page: write the task by hand, pick zenbox or the Mac, a space, a folder and the agent (Claude, Codex, Antigravity, Grok). Built as the **New agent** page: the hub writes `agents/launch.json` (machines, the agents installed on each, the Herdr app's spaces from `herdr-app ls`, and `Documents/Misc` and `Documents/Projects` to keep new work in: owner, 2026-12-31) every 5 minutes; Start puts a `launch` item in the outbox; agents start without permission prompts (owner, 2026-12-17: `claude`/`agy --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`, `grok --always-approve`); the hub runs `hc run --bg --keep --no-parent --outlive-parent --label marginalia=task` there, with `herdr.space` and `herdr.tab` labels that make it a tab in the chosen space, and types the task (a picture of the handwriting) once the agent is idle. A start that fails is kept as `.undeliverable` and never retried, so one tap never starts two agents. |
+| Ending agents | Holding a working agent's card offers **End agent**: an `end` item in the outbox names the agent's key; the hub checks the terminal still is that agent, runs `hc kill` and moves it to Archive. Retried until it works, e.g. while its machine is offline. Deleting an archived reply removes the tablet's copy; the hub keeps its own. |
 | Alerts | Unread badge on the Agents folder and each agent folder, and a dot next to the clock in the status bar. No waking from sleep. |
 | Ended agents | Marked "ended", moved to Archive after 7 days. Nothing is deleted automatically. |
 | Network | zenbox is the hub. The tablet talks only to zenbox, over USB or Wi-Fi. zenbox reaches the Mac with hc over Tailscale SSH. Later (owner's request, 2026-12-15): a small Tailscale client on the tablet, if it doesn't slow it down, so it syncs from any Wi-Fi. |
@@ -59,6 +60,20 @@ pen, and send back. The agent continues from your handwritten feedback.
   The hub pulls it, runs `marginalia --feedback-pages` on the computer to draw the
   inked pages exactly as the tablet does (`src/feedback.rs`), copies them beside the
   agent with `hc put` and prompts it with `hc send` straight away; a busy agent queues it (owner, 2026-12-16). Only an open dialog makes it wait.
+
+- The hub keeps one SSH connection to the tablet open on its own thread (`TabletLink`).
+  A small loop on the tablet reports notes in the outbox within 0.2 s, and new replies
+  are pushed as soon as they are written; the hub then touches `agents/.arrived`, which
+  is all the tablet watches. Without the cable the USB address is given up after 0.3 s
+  instead of 3 s, and the cable is taken up again within 10 s of plugging it in.
+
+- A reply opens at the owner's last prompt (owner, 2026-12-31), not at its end: page 1,
+  where the prompt is quoted, or for a reply taken from the agent's screen the page its
+  last prompt starts (`open_page` in the reply's JSON).
+
+- Notes are named after the agent's own title, what it says it is working on (owner,
+  2026-12-31); its hc name or herdr tab is only used until it has one. Archived replies
+  keep the title they were written under (`agent_name` in the reply's JSON).
 
 ## Original architecture sketch
 

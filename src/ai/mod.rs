@@ -1,6 +1,6 @@
 //! AI integration: handwritten questions, AI-maintained notes, and AI notes
-//! where the model reads and draws on the canvas. Claude, Gemini, ChatGPT or
-//! OpenRouter answer; see `provider` for choosing one.
+//! where the model reads and draws on the canvas. The owner's Claude, ChatGPT or
+//! Google plan answers, or a service with an API key; see `provider` for choosing one.
 
 pub mod client;
 pub mod provider;

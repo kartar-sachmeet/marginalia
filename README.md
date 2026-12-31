@@ -112,12 +112,18 @@ Check the UI without a window:
 ```sh
 cargo run --release -- --screenshot reader-settings /tmp/shot.png
 # scenes: library notebook lasso ai-panel ai-note reader reader-settings contents reader-notes reader-magnifier
-#         settings settings-password tablet tablet-connected pdf pdf-magnifier pdf-zoom pdf-pinching library-pdf, or pdf:<file.pdf>[:<page>] to open any PDF at a page
+#         settings settings-password new-agent tablet tablet-connected pdf pdf-magnifier pdf-zoom pdf-pinching library-pdf, or pdf:<file.pdf>[:<page>] to open any PDF at a page
 ```
 
 ## AI setup
 
-Put a key for any of the services in `~/.config/marginalia/config.json` (a template with empty keys
+AI notes can use your own Claude, ChatGPT or Google plan, with no API key: choose **Claude**,
+**Codex** or **Antigravity** under *AI notes use* in the settings (tap the clock). The tablet hands
+the question to the agent hub, which asks `claude`, `codex` or `agy` on the computer, so the
+computer has to be on, with that tool signed in. `"provider"` also takes `claude-plan`,
+`codex-plan` and `antigravity-plan`, each with an optional `"model"`.
+
+Or use an API key, which works without the computer. Put a key for any of the services in `~/.config/marginalia/config.json` (a template with empty keys
 is there already; empty keys count as "not set up"), then copy it to the tablet with
 `tools/marginalia-device push-config`. `"model"` is optional:
 
@@ -133,10 +139,10 @@ is there already; empty keys count as "not set up"), then copy it to the tablet 
 
 Default models: `claude-opus-5-5`, `gemini-flash-latest`, `gpt-6.2-astra`, `openrouter/auto`.
 `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY` and `OPENROUTER_API_KEY` also work, and an
-old-style top-level `"api_key"` counts as the Claude key. The quick menu's **AI** row switches
-between the services that have a key, and the choice is remembered.
+old-style top-level `"api_key"` counts as the Claude key. The settings and the quick menu's **AI**
+row switch between the plans and the services that have a key, and the choice is remembered.
 
-Requests go straight from the tablet to the service, asking for JSON that matches a schema
+With a key, requests go straight from the tablet to the service, asking for JSON that matches a schema
 (structured outputs on every service). Handwriting is sent as an image; the model transcribes
 and answers it.
 
@@ -248,6 +254,7 @@ tablet), `RM_MONITOR`. Other remouse flags go in `REMOUSE_ARGS`, e.g. `REMOUSE_A
 | Notebooks: pens, pressure, erasers, lasso, undo, templates, page corner | done |
 | EPUB reader: phased reflow, linked contents, pen notes on pages, settings | done |
 | Stock library: EPUBs and PDFs from the reMarkable app appear under a "reMarkable" folder | done |
+| Old notes: `tools/marginalia-device import-notes` copies the stock app's notebooks, every page and stroke, into an "Old notes" folder with their folders kept, and handwriting on books onto their PDFs ("… (my notes)"). Long scrolling pages become several. Run it again for what is new; documents opened or edited in Marginalia since are never overwritten | done |
 | PDFs in the reader: notes, lasso, AI, background rendering with prefetch, covers, progress | done; pages render in 0.15–0.7 s on the tablet |
 | Magnifier pane (sharp PDF enlargements, pen hover) | works, but **too slow on the tablet**; must become instant, see `docs/known-issues.md` |
 | AI panel, AI notes, AI drawing; Claude / Gemini / ChatGPT / OpenRouter | done; needs a key to exercise |
@@ -258,6 +265,8 @@ tablet), `RM_MONITOR`. Other remouse flags go in `REMOUSE_ARGS`, e.g. `REMOUSE_A
 | Lock screen with Shiva and Shakti art, sleep and wake on the power button, auto-lock (20 min, set in Settings) | sleep and wake work on the tablet |
 | PDF margin cropping, PDF table of contents, sharp magnifier for ebooks | next |
 | Agent inbox: replies as PDFs to annotate and send back, permission popups, both PCs (`docs/agent-inbox.md`) | working on the tablet; clean Antigravity and Grok replies next |
+| New agent page (+ in Agents, or + → Agent): pick the computer, agent, space and folder (Documents/Misc or Documents/Projects), write the task, Start | works from the hub on; the page itself not yet tried on the tablet |
+| End agent (hold its card in Agents): stops it and closes its tab; replies stay in Archive | works from the hub on; the menu not yet tried on the tablet |
 | Agent hub as a laptop service (`tools/agents/install-service`), Tailscale on the tablet (`tools/marginalia-tailscale`) | working; notes reach agents over any Wi-Fi |
 | Settings panel: Wi-Fi, sleep timer, battery, storage, Tailscale | done; joining a new network first tried on the tablet next |
 | Handwriting-to-text, renaming via handwriting | later |

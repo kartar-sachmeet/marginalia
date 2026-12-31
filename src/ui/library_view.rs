@@ -18,7 +18,7 @@ use crate::input::{classify_swipe, InputEvent, Key, Phase, SwipeDirection};
 use crate::library::agents;
 use crate::library::covers::Covers;
 use crate::library::{DocumentKind, DocumentMeta, ItemId, Library, NotebookContent, Template};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,11 +54,18 @@ enum Menu {
     Item(Card),
     MoveTo(ItemId),
     ConfirmDelete(Card),
+    /// Ending the agent whose latest reply this is.
+    ConfirmEnd(ItemId),
 }
 
-const CREATE_OPTIONS: [&str; 5] = ["Notebook", "Quick note", "AI note", "Board", "Folder"];
+const CREATE_OPTIONS: [&str; 6] = ["Notebook", "Quick note", "AI note", "Board", "Agent", "Folder"];
 /// The create menu's "Board" row: a board shared live with the computer.
 const CREATE_BOARD: usize = 3;
+/// The create menu's "Agent" row: a coding agent started on a computer with a handwritten task.
+const CREATE_AGENT: usize = 4;
+
+const END_AGENT_LABEL: &str = "End agent";
+const ENDING_LABEL: &str = "Ending…";
 
 const GRID_COLUMNS: usize = 4;
 const GRID_ROWS: usize = 3;
@@ -103,11 +110,13 @@ pub struct LibraryView {
     press: Option<(Point, Instant, Option<Card>)>,
     thumbnails: HashMap<ItemId, (u64, Canvas)>,
     covers: Covers,
+    /// Latest replies of agents asked to end, until they move to the archive.
+    ending: HashSet<ItemId>,
 }
 
 impl LibraryView {
     pub fn new() -> Self {
-        Self { drawer_open: false, section: Section::MyFiles, folder: None, page: 0, menu: None, press: None, thumbnails: HashMap::new(), covers: Covers::new(config::covers_dir()) }
+        Self { drawer_open: false, section: Section::MyFiles, folder: None, page: 0, menu: None, press: None, thumbnails: HashMap::new(), covers: Covers::new(config::covers_dir()), ending: HashSet::new() }
     }
 
     /// Back at the library after a document: the folder it showed may have gone
@@ -287,11 +296,13 @@ impl LibraryView {
                     "Open".into(),
                     if favorite { "Remove from favorites" } else { "Add to favorites" }.into(),
                     "Move to…".into(),
-                    "Delete".into(),
+                    // A working agent's card stands for the agent, not just this reply.
+                    if agents::working_agent(library, id, &config::agents_dir()).is_some() { END_AGENT_LABEL } else { "Delete" }.into(),
                 ]
             }
             Menu::MoveTo(_) => self.move_targets(library).into_iter().map(|(_, name)| name).collect(),
             Menu::ConfirmDelete(_) => vec!["Tap to confirm delete".into(), "Cancel".into()],
+            Menu::ConfirmEnd(_) => vec!["Tap to end this agent".into(), "Cancel".into()],
         };
         let origin = match menu {
             Menu::Create => self.menu_origin(),
@@ -376,6 +387,10 @@ impl LibraryView {
             return Action::Redraw;
         }
         if Self::create_button().contains(pos) {
+            // In Agents, + can only mean a new agent.
+            if self.in_agents(ctx) {
+                return Action::NewAgent;
+            }
             self.menu = Some(Menu::Create);
             return Action::Redraw;
         }
@@ -469,6 +484,7 @@ impl LibraryView {
             Menu::Create => return self.create(index, ctx),
             Menu::Item(card) => match (index, &card) {
                 (0, _) => return self.open(card, ctx),
+                (3, Card::Document(id)) if agents::working_agent(&ctx.library, id, &config::agents_dir()).is_some() => self.menu = Some(Menu::ConfirmEnd(id.clone())),
                 (1, Card::Folder(_)) | (3, Card::Document(_)) => self.menu = Some(Menu::ConfirmDelete(card)),
                 (1, Card::Document(id)) => {
                     if let Some(doc) = ctx.library.document_mut(id) {
@@ -489,6 +505,9 @@ impl LibraryView {
                 match card {
                     Card::Folder(id) => ctx.library.remove_folder(&id),
                     Card::Document(id) => {
+                        if let Some(document) = ctx.library.document(&id) {
+                            agents::delete_reply(document);
+                        }
                         ctx.library.remove_document(&id);
                         ctx.store.delete_document_files(&id);
                         self.thumbnails.remove(&id);
@@ -497,9 +516,26 @@ impl LibraryView {
                 }
                 ctx.save_library();
             }
-            Menu::ConfirmDelete(_) => {}
+            Menu::ConfirmEnd(id) if index == 0 => self.end_agent(&id, &ctx.library),
+            Menu::ConfirmDelete(_) | Menu::ConfirmEnd(_) => {}
         }
         Action::Redraw
+    }
+
+    /// The card says "Ending…" until the hub has stopped the agent and its replies move to the archive.
+    fn end_agent(&mut self, id: &str, library: &Library) {
+        let Some(agent) = agents::working_agent(library, id, &config::agents_dir()) else { return };
+        match crate::feedback::ask_to_end(&agent) {
+            Ok(()) => {
+                self.ending.insert(id.to_owned());
+            }
+            Err(error) => eprintln!("marginalia: could not ask to end {agent}: {error:#}"),
+        }
+    }
+
+    /// Showing the Agents folder or one inside it.
+    fn in_agents(&self, ctx: &UiContext) -> bool {
+        self.section == Section::MyFiles && self.folder.as_ref().and_then(|id| ctx.library.folder(id)).is_some_and(|folder| agents::is_agent_folder(folder.stock_id.as_deref()))
     }
 
     /// Creates one of `CREATE_OPTIONS` in the current folder and opens it.
@@ -509,6 +545,7 @@ impl LibraryView {
             0 => ("Notebook", DocumentKind::Notebook, Template::Lined, here),
             1 => ("Quick note", DocumentKind::QuickNote, Template::Blank, Some(ctx.library.quick_notes_folder())),
             2 => ("AI note", DocumentKind::AiNote, Template::Blank, here),
+            CREATE_AGENT => return Action::NewAgent,
             CREATE_BOARD => {
                 let name = ctx.library.next_name("Board");
                 let id = ctx.library.create_document(&name, DocumentKind::Board, here);
@@ -661,8 +698,17 @@ impl LibraryView {
                     Some(agent) => draw_title_icon(canvas, title_rect, Icon::for_agent(&agent.tool)),
                     None => title_rect,
                 };
-                ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title_rect, &format!("{star}{}", doc.name), Gray::BLACK, Align::Left);
-                ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, subtitle_rect, &describe(&doc), Gray::MID, Align::Left);
+                let ending = self.ending.contains(id) && agents::working_agent(&ctx.library, id, &config::agents_dir()).is_some();
+                let status = if ending { ENDING_LABEL.to_owned() } else { describe(&doc) };
+                let title = format!("{star}{}", doc.name);
+                let subtitle_rect = if doc.agent.is_some() && ctx.text.width(Face::SansBold, UI_FONT_PX, &title) > title_rect.w {
+                    let bottom = draw_long_title(canvas, &mut ctx.text, title_rect, &title);
+                    Rect::new(subtitle_rect.x, bottom, subtitle_rect.w, subtitle_rect.h)
+                } else {
+                    ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title_rect, &title, Gray::BLACK, Align::Left);
+                    subtitle_rect
+                };
+                ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, subtitle_rect, &status, Gray::MID, Align::Left);
                 if doc.unread {
                     draw_badge(canvas, &mut ctx.text, Rect::new(preview.x, preview.y, preview.w, BADGE_HEIGHT + 2.0 * BADGE_INSET), NEW_BADGE_LABEL);
                 }
@@ -692,7 +738,8 @@ impl LibraryView {
                 board_thumbnail(&ctx.store.load_board(&doc.id), preview.w as u32, preview.h as u32)
             } else {
                 let content = ctx.store.load_notebook(&doc.id).unwrap_or_default();
-                let first_page = content.pages.into_iter().next().unwrap_or_default();
+                let mut first_page = content.pages.into_iter().next().unwrap_or_default();
+                ctx.store.load_page_ink(&doc.id, &mut first_page);
                 thumbnail(&mut ctx.text, &first_page, preview.w as u32, preview.h as u32)
             };
             self.thumbnails.insert(doc.id.clone(), (doc.modified, small));
@@ -751,6 +798,18 @@ fn folder_icon(folder: &crate::library::model::Folder) -> Icon {
     Icon::Folder
 }
 
+/// An agent's title says what it is working on, so a long one takes a second,
+/// slightly smaller line, using some of the gap below the card. Returns where it ends.
+fn draw_long_title(canvas: &mut Canvas, text: &mut TextRenderer, first_line: Rect, title: &str) -> f32 {
+    const LINE_HEIGHT: f32 = 32.0;
+    let lines = text.wrap(Face::SansBold, SMALL_FONT_PX, title, first_line.w);
+    let rest = lines[1..].join(" ");
+    let line = |index: f32| Rect::new(first_line.x, first_line.y + index * LINE_HEIGHT, first_line.w, LINE_HEIGHT);
+    text.draw_label(canvas, Face::SansBold, SMALL_FONT_PX, line(0.0), &lines[0], Gray::BLACK, Align::Left);
+    text.draw_label(canvas, Face::SansBold, SMALL_FONT_PX, line(1.0), &rest, Gray::BLACK, Align::Left);
+    line(1.0).bottom()
+}
+
 /// An icon at the start of a card's title (an agent's tool); returns the room left for the title.
 fn draw_title_icon(canvas: &mut Canvas, title: Rect, icon: Icon) -> Rect {
     const ICON_GAP: f32 = 10.0;
@@ -798,7 +857,7 @@ fn describe(doc: &DocumentMeta) -> String {
     };
     if let Some(sent) = doc.feedback {
         return match sent.delivered_at {
-            Some(at) => format!("Waiting on the agent · sent {}", crate::device_status::clock_label_at(at)),
+            Some(at) => format!("Sent · {}", crate::device_status::clock_label_at(at)),
             None => "Waiting on the agent".to_owned(),
         };
     }

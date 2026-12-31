@@ -9,6 +9,7 @@ mod lasso_context;
 mod library_view;
 pub mod lock_screen;
 mod magnifier;
+mod new_agent_view;
 mod notebook_view;
 mod page_corner;
 pub mod page_render;
@@ -36,6 +37,7 @@ use lock_screen::LockScreen;
 use notebook_view::NotebookView;
 use reader_view::ReaderView;
 use tablet_view::TabletView;
+use new_agent_view::NewAgentView;
 use settings_panel::{SettingsInput, SettingsPanel};
 use status_bar::StatusBar;
 use std::time::{Duration, Instant};
@@ -74,6 +76,8 @@ pub enum Action {
     /// Back to the library as it was when the open screen was opened (its folder).
     Back,
     EnterTabletMode,
+    /// The New agent page: start a coding agent with a handwritten task.
+    NewAgent,
     /// Internal to views: the page corner was tapped or a finger swiped forward.
     NextPage,
     /// Internal to views: a finger swiped backward.
@@ -104,10 +108,16 @@ enum Route {
     Reader(Box<ReaderView>),
     Tablet(TabletView),
     Board(Box<BoardView>),
+    NewAgent(Box<NewAgentView>),
 }
 
 /// How often to look for books and articles copied in while running.
 const IMPORT_CHECK_INTERVAL: Duration = Duration::from_secs(4);
+/// The hub touches a file after copying replies in; looking at it costs nothing.
+const ARRIVAL_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// Even with no arrivals, replies are sorted again this often (old ones move to the
+/// archive). Rereading thousands of files is too slow to do all the time.
+const REPLIES_RESYNC_INTERVAL: Duration = Duration::from_secs(300);
 /// How long the lock screen stays up before the tablet sleeps: long enough for
 /// the panel to finish its full refresh of the artwork.
 const SLEEP_AFTER_LOCK: Duration = Duration::from_secs(3);
@@ -128,6 +138,10 @@ struct Locked {
 pub struct App {
     ctx: UiContext,
     import_checked: Instant,
+    arrival_checked: Instant,
+    /// When the hub last copied something in, as of the last look.
+    arrived: Option<std::time::SystemTime>,
+    replies_synced: Instant,
     canvas: Canvas,
     route: Route,
     needs_redraw: bool,
@@ -161,6 +175,9 @@ impl App {
         Self {
             ctx,
             import_checked: Instant::now(),
+            arrival_checked: Instant::now(),
+            arrived: crate::library::agents::last_arrival(&crate::config::agents_dir()),
+            replies_synced: Instant::now(),
             canvas: Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT),
             route: Route::Library(LibraryView::new()),
             needs_redraw: true,
@@ -209,6 +226,11 @@ impl App {
         self.popups.poll();
         self.popups.show(&mut self.ctx.text);
         self.popup_to_draw = true;
+    }
+
+    /// Opens the New agent page, as the + menu would (used by screenshot scenes).
+    pub fn start_new_agent(&mut self) {
+        self.apply(Action::NewAgent);
     }
 
     /// Shows the settings' password page for `ssid` (used by screenshot scenes).
@@ -281,6 +303,7 @@ impl App {
             Route::Reader(view) => view.handle(&event, &mut self.canvas, &mut self.ctx),
             Route::Tablet(view) => view.handle(&event),
             Route::Board(view) => view.handle(&event, &mut self.canvas),
+            Route::NewAgent(view) => view.handle(&event, &mut self.canvas, &mut self.ctx.text),
         };
         self.apply(action);
     }
@@ -348,7 +371,7 @@ impl App {
         match &mut self.route {
             Route::Notebook(view) => view.save(&mut self.ctx),
             Route::Reader(view) => view.save(&mut self.ctx),
-            Route::Library(_) | Route::Tablet(_) | Route::Board(_) => {}
+            Route::Library(_) | Route::Tablet(_) | Route::Board(_) | Route::NewAgent(_) => {}
         }
     }
 
@@ -383,6 +406,7 @@ impl App {
             Route::Reader(view) => view.tick(&mut self.canvas, &mut self.ctx),
             Route::Tablet(view) => view.tick(),
             Route::Board(view) => view.tick(&mut self.canvas, &mut self.ctx),
+            Route::NewAgent(_) => Action::None,
         };
         self.apply(action);
     }
@@ -405,12 +429,21 @@ impl App {
     /// Picks up EPUBs copied in while Marginalia runs, e.g. by `marginalia-send`,
     /// and agents' replies copied in by the agent hub.
     fn import_new_books(&mut self) {
-        if self.import_checked.elapsed() < IMPORT_CHECK_INTERVAL {
+        let replies_due = self.replies_due();
+        let books_due = self.import_checked.elapsed() >= IMPORT_CHECK_INTERVAL;
+        if !replies_due && !books_due {
             return;
         }
-        self.import_checked = Instant::now();
-        let books = self.ctx.store.import_new_books(&mut self.ctx.library);
-        let replies = crate::library::agents::sync(&mut self.ctx.library, &crate::config::agents_dir());
+        let mut books = 0;
+        if books_due {
+            self.import_checked = Instant::now();
+            books = self.ctx.store.import_new_books(&mut self.ctx.library);
+        }
+        let mut replies = 0;
+        if replies_due {
+            self.replies_synced = Instant::now();
+            replies = crate::library::agents::sync(&mut self.ctx.library, &crate::config::agents_dir());
+        }
         self.status.set_unread_replies(crate::library::agents::any_unread(&self.ctx.library));
         if books + replies > 0 {
             self.ctx.save_library();
@@ -418,6 +451,18 @@ impl App {
                 self.needs_redraw = true;
             }
         }
+    }
+
+    /// Whether the hub copied something in since the last look, or it has been long enough.
+    fn replies_due(&mut self) -> bool {
+        if self.arrival_checked.elapsed() < ARRIVAL_CHECK_INTERVAL {
+            return false;
+        }
+        self.arrival_checked = Instant::now();
+        let arrived = crate::library::agents::last_arrival(&crate::config::agents_dir());
+        let is_new = arrived != self.arrived;
+        self.arrived = arrived;
+        is_new || self.replies_synced.elapsed() >= REPLIES_RESYNC_INTERVAL
     }
 
     fn apply(&mut self, action: Action) {
@@ -446,13 +491,17 @@ impl App {
                 self.needs_redraw = true;
             }
             Action::Open(id) => self.open(id),
-            Action::EnterTabletMode => {
-                if let Route::Library(view) = std::mem::replace(&mut self.route, Route::Tablet(TabletView::enter())) {
-                    self.previous_library = Some(view);
-                }
-                self.needs_redraw = true;
-            }
+            Action::EnterTabletMode => self.show(Route::Tablet(TabletView::enter())),
+            Action::NewAgent => self.show(Route::NewAgent(Box::new(NewAgentView::load()))),
         }
+    }
+
+    /// Switches to `route`, remembering the library it left for Back.
+    fn show(&mut self, route: Route) {
+        if let Route::Library(view) = std::mem::replace(&mut self.route, route) {
+            self.previous_library = Some(view);
+        }
+        self.needs_redraw = true;
     }
 
     fn open(&mut self, id: ItemId) {
@@ -472,10 +521,7 @@ impl App {
                 None => return,
             },
         };
-        if let Route::Library(view) = std::mem::replace(&mut self.route, route) {
-            self.previous_library = Some(view);
-        }
-        self.needs_redraw = true;
+        self.show(route);
     }
 
     fn close_current(&mut self) {
@@ -484,7 +530,7 @@ impl App {
             Route::Reader(view) => view.save(&mut self.ctx),
             Route::Tablet(view) => view.leave(),
             Route::Board(view) => view.close(&mut self.ctx),
-            Route::Library(_) => {}
+            Route::Library(_) | Route::NewAgent(_) => {}
         }
     }
 
@@ -508,6 +554,7 @@ impl App {
                 Route::Reader(view) => view.draw(&mut self.canvas, &mut self.ctx),
                 Route::Tablet(view) => view.draw(&mut self.canvas, &mut self.ctx),
                 Route::Board(view) => view.draw(&mut self.canvas, &mut self.ctx),
+                Route::NewAgent(view) => view.draw(&mut self.canvas, &mut self.ctx.text),
             }
             self.draw_status();
             if self.menu_open {

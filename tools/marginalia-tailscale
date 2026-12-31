@@ -98,7 +98,8 @@ After=dropbearkey.service
 [Service]
 Environment="DROPBEAR_ED25519KEY_DIR=/etc/dropbear"
 # -s: no password logins, only the keys in /home/root/.ssh/authorized_keys.
-ExecStart=-/usr/sbin/dropbear -s -i -r ${DROPBEAR_ED25519KEY_DIR}/dropbear_ed25519_host_key
+# -K: ends sessions whose computer went away (Wi-Fi lost), which otherwise pile up.
+ExecStart=-/usr/sbin/dropbear -s -i -K 30 -r ${DROPBEAR_ED25519KEY_DIR}/dropbear_ed25519_host_key
 StandardInput=socket
 KillMode=process
 UNIT

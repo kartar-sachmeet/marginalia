@@ -36,7 +36,7 @@ pub fn outbox_dir() -> PathBuf {
 const OUTBOX_DIR: &str = "agents-outbox";
 const OUTBOX_EXTENSION: &str = "json";
 /// The hub writes `<reply>.delivered.json` beside a reply once the agent has the notes.
-const RECEIPT_SUFFIX: &str = ".delivered.json";
+pub const RECEIPT_SUFFIX: &str = ".delivered.json";
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -73,13 +73,34 @@ pub fn put_in_outbox(item: &OutboxItem, id: &str) -> anyhow::Result<()> {
     put_json_in_outbox(&serde_json::to_vec(item)?, &format!("{}-{id}", item.sent_at))
 }
 
+/// Asks the hub to end an agent: stop its program and close its tab.
+#[derive(Serialize)]
+struct EndRequest<'a> {
+    kind: &'a str,
+    /// The agent's key, its folder in the inbox.
+    agent: &'a str,
+    sent_at: u64,
+}
+
+const END_KIND: &str = "end";
+
+pub fn ask_to_end(agent: &str) -> anyhow::Result<()> {
+    let sent_at = crate::library::model::now_seconds();
+    put_json_in_outbox(&serde_json::to_vec(&EndRequest { kind: END_KIND, agent, sent_at })?, &format!("{sent_at}-end-{agent}"))
+}
+
+/// Where `put_json_in_outbox` leaves `name` until the hub collects it.
+pub fn outbox_file(name: &str) -> PathBuf {
+    outbox_dir().join(format!("{name}.{OUTBOX_EXTENSION}"))
+}
+
 /// Puts `json` in the outbox as `<name>.json`, written whole and then renamed.
 pub fn put_json_in_outbox(json: &[u8], name: &str) -> anyhow::Result<()> {
     let dir = outbox_dir();
     std::fs::create_dir_all(&dir)?;
     let temporary = dir.join(format!("{name}.tmp"));
     std::fs::write(&temporary, json)?;
-    std::fs::rename(&temporary, dir.join(format!("{name}.{OUTBOX_EXTENSION}")))?;
+    std::fs::rename(&temporary, outbox_file(name))?;
     Ok(())
 }
 

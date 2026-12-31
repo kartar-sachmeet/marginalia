@@ -104,6 +104,19 @@ pub struct DocumentMeta {
     /// shown as its tool's icon beside the name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentTag>,
+    /// Copied from the stock app (`--import-notes`): from what, and when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock: Option<StockOrigin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StockOrigin {
+    /// The stock document's uuid.
+    pub id: String,
+    /// The stock app's own modification time, in its milliseconds.
+    pub modified: u64,
+    /// Seconds since 1970.
+    pub imported_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +229,7 @@ impl Library {
             unread: false,
             feedback: None,
             agent: None,
+            stock: None,
         });
         id
     }
@@ -328,7 +342,15 @@ impl Template {
     }
 }
 
-/// Typed text placed on a page, currently only by the AI.
+/// Where an imported page's template lines are, so its writing still sits on them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Ruling {
+    /// How far down the first line (or row of the grid) is.
+    pub first: f32,
+    pub spacing: f32,
+}
+
+/// Typed text placed on a page: by the AI, or in the stock app before importing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextItem {
     pub x: f32,
@@ -344,6 +366,13 @@ pub struct TextItem {
 pub struct Page {
     #[serde(default)]
     pub template: Template,
+    /// Imported pages: the template's own spacing instead of Marginalia's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruling: Option<Ruling>,
+    /// Imported pages not written on since: the file holding their ink, read
+    /// when the page is shown (`Store::load_page_ink`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink_file: Option<String>,
     #[serde(default)]
     pub strokes: Vec<Stroke>,
     #[serde(default)]
@@ -356,6 +385,15 @@ pub struct NotebookContent {
 }
 
 impl NotebookContent {
+    /// For saving: ink that is in a page's own file is left out.
+    pub fn without_filed_ink(&self) -> Self {
+        let page = |page: &Page| match &page.ink_file {
+            Some(_) => Page { strokes: Vec::new(), texts: page.texts.clone(), ink_file: page.ink_file.clone(), ..*page },
+            None => page.clone(),
+        };
+        Self { pages: self.pages.iter().map(page).collect() }
+    }
+
     pub fn with_one_page(template: Template) -> Self {
         Self { pages: vec![Page { template, ..Page::default() }] }
     }

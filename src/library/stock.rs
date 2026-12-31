@@ -22,6 +22,11 @@ const ROOT_PARENT: &str = "";
 pub const MIRROR_FOLDER_NAME: &str = "reMarkable";
 /// Marks the mirror folder itself in `Folder::stock_id`.
 const MIRROR_ROOT_ID: &str = "stock-root";
+/// The folder holding the notes copied from the stock app, with the stock
+/// folders they were in; their ids carry a prefix, apart from the books' mirror.
+pub const OLD_NOTES_FOLDER_NAME: &str = "Old notes";
+const OLD_NOTES_ROOT_ID: &str = "old-notes-root";
+const OLD_NOTES_PREFIX: &str = "old-notes:";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,17 +38,25 @@ struct Metadata {
     parent: String,
     #[serde(default)]
     deleted: bool,
+    /// Milliseconds since 1970, written as strings.
+    #[serde(default)]
+    created_time: String,
+    #[serde(default)]
+    last_modified: String,
 }
 
 #[derive(Debug)]
-struct Item {
-    name: String,
-    parent: String,
-    is_folder: bool,
+pub(super) struct Item {
+    pub name: String,
+    pub parent: String,
+    pub is_folder: bool,
     book: Option<DocumentKind>,
+    /// Milliseconds since 1970; 0 if unknown.
+    pub created: u64,
+    pub modified: u64,
 }
 
-fn read_items(dir: &Path) -> HashMap<String, Item> {
+pub(super) fn read_items(dir: &Path) -> HashMap<String, Item> {
     let Ok(entries) = std::fs::read_dir(dir) else { return HashMap::new() };
     entries
         .flatten()
@@ -60,14 +73,21 @@ fn read_items(dir: &Path) -> HashMap<String, Item> {
                 .map(|extension| path.with_extension(extension))
                 .find(|file| file.is_file())
                 .and_then(|file| DocumentKind::for_book_file(&file));
-            let item = Item { name: metadata.visible_name, parent: metadata.parent, is_folder: metadata.kind == COLLECTION_TYPE, book };
+            let item = Item {
+                name: metadata.visible_name,
+                parent: metadata.parent,
+                is_folder: metadata.kind == COLLECTION_TYPE,
+                book,
+                created: metadata.created_time.parse().unwrap_or_default(),
+                modified: metadata.last_modified.parse().unwrap_or_default(),
+            };
             Some((uuid, item))
         })
         .collect()
 }
 
 /// Whether `uuid` sits somewhere inside the trash (or under a missing folder).
-fn is_trashed(items: &HashMap<String, Item>, uuid: &str) -> bool {
+pub(super) fn is_trashed(items: &HashMap<String, Item>, uuid: &str) -> bool {
     let mut seen = HashSet::new();
     let mut current = uuid;
     while let Some(item) = items.get(current) {
@@ -90,7 +110,7 @@ pub fn sync(library: &mut Library, stock_dir: &Path) -> usize {
     if books.is_empty() {
         return 0;
     }
-    let mut folders = FolderMirror::new(library);
+    let mut folders = FolderMirror::for_books(library);
     let mut added = 0;
     for item in books {
         let kind = item.book.clone().expect("filtered on book above");
@@ -115,20 +135,32 @@ fn forget_vanished_books(library: &mut Library, stock_dir: &Path) {
 }
 
 /// Maps stock folder uuids to Marginalia folders, creating them on demand.
-struct FolderMirror {
+pub(super) struct FolderMirror {
     by_stock_id: HashMap<String, ItemId>,
+    root_name: &'static str,
+    root_id: &'static str,
+    /// Before the stock folder's uuid in `Folder::stock_id`.
+    id_prefix: &'static str,
 }
 
 impl FolderMirror {
-    fn new(library: &Library) -> Self {
-        let by_stock_id = library.folders.iter().filter_map(|f| Some((f.stock_id.clone()?, f.id.clone()))).collect();
-        Self { by_stock_id }
+    fn for_books(library: &Library) -> Self {
+        Self::new(library, MIRROR_FOLDER_NAME, MIRROR_ROOT_ID, "")
     }
 
-    /// The Marginalia folder for stock folder `uuid` (root → the mirror folder).
-    fn mirror(&mut self, library: &mut Library, items: &HashMap<String, Item>, uuid: &str) -> ItemId {
-        let stock_id = if uuid == ROOT_PARENT { MIRROR_ROOT_ID } else { uuid };
-        if let Some(id) = self.by_stock_id.get(stock_id) {
+    pub fn for_old_notes(library: &Library) -> Self {
+        Self::new(library, OLD_NOTES_FOLDER_NAME, OLD_NOTES_ROOT_ID, OLD_NOTES_PREFIX)
+    }
+
+    fn new(library: &Library, root_name: &'static str, root_id: &'static str, id_prefix: &'static str) -> Self {
+        let by_stock_id = library.folders.iter().filter_map(|f| Some((f.stock_id.clone()?, f.id.clone()))).collect();
+        Self { by_stock_id, root_name, root_id, id_prefix }
+    }
+
+    /// The Marginalia folder for stock folder `uuid` (root → the folder holding them all).
+    pub fn mirror(&mut self, library: &mut Library, items: &HashMap<String, Item>, uuid: &str) -> ItemId {
+        let stock_id = if uuid == ROOT_PARENT { self.root_id.to_owned() } else { format!("{}{uuid}", self.id_prefix) };
+        if let Some(id) = self.by_stock_id.get(&stock_id) {
             if let Some(item) = items.get(uuid).filter(|item| item.is_folder) {
                 if let Some(folder) = library.folders.iter_mut().find(|f| &f.id == id) {
                     folder.name.clone_from(&item.name);
@@ -138,13 +170,13 @@ impl FolderMirror {
         }
         let (name, parent) = match items.get(uuid).filter(|item| item.is_folder) {
             Some(item) => (item.name.clone(), Some(self.mirror(library, items, &item.parent))),
-            None => (MIRROR_FOLDER_NAME.to_owned(), None),
+            None => (self.root_name.to_owned(), None),
         };
         let id = library.create_folder(&name, parent);
         if let Some(folder) = library.folders.iter_mut().find(|f| f.id == id) {
-            folder.stock_id = Some(stock_id.to_owned());
+            folder.stock_id = Some(stock_id.clone());
         }
-        self.by_stock_id.insert(stock_id.to_owned(), id.clone());
+        self.by_stock_id.insert(stock_id, id.clone());
         id
     }
 }

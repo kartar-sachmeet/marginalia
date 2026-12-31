@@ -1,13 +1,16 @@
 //! JSON persistence. Layout under the data directory:
 //!   library.json              folders + document metadata
 //!   documents/<id>.json       notebook pages (strokes, AI text)
+//!   documents/<id>.ink/       ink of imported pages not written on since, a file per page
 //!   documents/<id>.notes.json AI notes taken while using that document
 //!   books/                    drop .epub and .pdf files here to import them
 //!   books/articles/           clipped web articles (shown in "Web articles")
 
+use super::{page_ink, Page};
 use super::model::{BookAnnotations, DocumentKind, HelperSheet, Library, NotebookContent};
 use super::ItemId;
 use crate::ai::NoteEntry;
+use crate::ink::Stroke;
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +21,7 @@ pub struct Store {
 const LIBRARY_FILE: &str = "library.json";
 const ANNOTATIONS_SUFFIX: &str = "annotations.json";
 const HELPER_SHEET_SUFFIX: &str = "helper.json";
+const INK_SUFFIX: &str = "ink";
 const BOARD_SUFFIX: &str = "board.json";
 const DOCUMENTS_DIR: &str = "documents";
 const BOOKS_DIR: &str = "books";
@@ -49,7 +53,34 @@ impl Store {
     }
 
     pub fn save_notebook(&self, id: &str, content: &NotebookContent) -> anyhow::Result<()> {
-        write_json(&self.document_path(id, "json"), content)
+        write_json(&self.document_path(id, "json"), &content.without_filed_ink())
+    }
+
+    /// Reads the ink of an imported page about to be shown.
+    pub fn load_page_ink(&self, id: &str, page: &mut Page) {
+        let Some(file) = &page.ink_file else { return };
+        match page_ink::read(&self.document_path(id, INK_SUFFIX).join(file)) {
+            Ok(strokes) => page.strokes = strokes,
+            Err(error) => eprintln!("marginalia: could not read a page's ink: {error:#}"),
+        }
+    }
+
+    /// Saves a notebook copied from the stock app, each page's ink in its own file.
+    pub fn save_imported_notebook(&self, id: &str, content: &mut NotebookContent, ink: &[Vec<Stroke>]) -> anyhow::Result<()> {
+        let dir = self.document_path(id, INK_SUFFIX);
+        if dir.is_dir() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        for (index, (page, strokes)) in content.pages.iter_mut().zip(ink).enumerate() {
+            if strokes.is_empty() {
+                continue;
+            }
+            let file = format!("{index}.{INK_SUFFIX}");
+            page_ink::write(&dir.join(&file), strokes)?;
+            page.ink_file = Some(file);
+        }
+        self.save_notebook(id, content)
     }
 
     pub fn load_notes(&self, id: &str) -> Vec<NoteEntry> {
@@ -88,6 +119,7 @@ impl Store {
         for suffix in ["json", "notes.json", ANNOTATIONS_SUFFIX, HELPER_SHEET_SUFFIX, BOARD_SUFFIX] {
             let _ = std::fs::remove_file(self.document_path(id, suffix));
         }
+        let _ = std::fs::remove_dir_all(self.document_path(id, INK_SUFFIX));
     }
 
     fn document_path(&self, id: &str, suffix: &str) -> PathBuf {

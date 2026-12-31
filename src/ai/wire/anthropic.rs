@@ -1,7 +1,7 @@
 //! Claude Messages API. There is no official Rust SDK, so this follows the
 //! documented HTTP shape directly.
 
-use crate::ai::client::{parse_reply, Effort, HttpRequest, Part, Prompt, MAX_OUTPUT_TOKENS};
+use crate::ai::client::{parse_reply, HttpRequest, Part, Prompt, MAX_OUTPUT_TOKENS};
 use crate::ai::provider::Settings;
 use serde_json::{json, Value};
 
@@ -9,13 +9,6 @@ const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const API_VERSION: &str = "2026-10-21";
 /// Lets the API retry a safety-declined request on a fallback model inside the same call.
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
-
-fn effort_name(effort: Effort) -> &'static str {
-    match effort {
-        Effort::Medium => "medium",
-        Effort::High => "high",
-    }
-}
 
 fn content_block(part: &Part) -> Value {
     match part {
@@ -34,7 +27,7 @@ pub fn request(settings: &Settings, prompt: &Prompt) -> HttpRequest {
         "system": prompt.system,
         "fallbacks": "default",
         "output_config": {
-            "effort": effort_name(prompt.effort),
+            "effort": prompt.effort.name(),
             "format": { "type": "json_schema", "schema": prompt.schema }
         },
         "messages": [{ "role": "user", "content": prompt.parts.iter().map(content_block).collect::<Vec<_>>() }]

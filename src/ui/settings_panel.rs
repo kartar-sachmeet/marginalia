@@ -1,6 +1,6 @@
 //! The settings panel, opened by tapping the clock and battery at the top of
 //! any screen: Wi-Fi (on/off, networks, joining one with a password typed on
-//! an on-screen keyboard), how soon the tablet sleeps, and the battery,
+//! an on-screen keyboard), how soon the tablet sleeps, which AI answers, and the battery,
 //! storage, Tailscale and software details the stock app's settings show.
 //!
 //! Like the permission popups it sits over whatever is open; ✕ or a tap
@@ -10,6 +10,7 @@
 use super::keyboard::{Keyboard, Typed};
 use super::theme::*;
 use super::widgets::{hline, icon_button, popover, text_button};
+use crate::ai::provider::{self, Provider};
 use crate::device_settings::{sleep_label, DeviceSettings, SLEEP_CHOICES};
 use crate::geometry::{Point, Rect};
 use crate::gfx::icons::Icon;
@@ -46,6 +47,7 @@ const HIDDEN_CHARACTER: &str = "•";
 const TITLE: &str = "Settings";
 const WIFI_LABEL: &str = "Wi-Fi";
 const SLEEP_LABEL: &str = "Sleep after";
+const AI_LABEL: &str = "AI notes use";
 const SCAN_LABEL: &str = "Scan";
 const SCANNING_LABEL: &str = "Looking for networks…";
 const NO_NETWORKS_LABEL: &str = "Tap Scan to look for networks";
@@ -68,6 +70,7 @@ enum Target {
     Scan,
     Network(usize),
     Sleep(usize),
+    Ai(usize),
     ShowPassword,
     Join,
     Cancel,
@@ -96,6 +99,9 @@ pub struct SettingsPanel {
     info: SystemInfo,
     info_arriving: Option<Receiver<SystemInfo>>,
     settings: DeviceSettings,
+    /// The AI buttons, and which service is in use; read when the panel opens.
+    ai_choices: Vec<Provider>,
+    ai: Option<Provider>,
     pressed: Option<Target>,
     keyboard: Keyboard,
     password: String,
@@ -112,6 +118,8 @@ impl SettingsPanel {
             info: SystemInfo::default(),
             info_arriving: None,
             settings: DeviceSettings::load(),
+            ai_choices: Vec::new(),
+            ai: None,
             pressed: None,
             keyboard: Keyboard::new(password_layout().keyboard),
             password: String::new(),
@@ -132,6 +140,7 @@ impl SettingsPanel {
         self.open = true;
         self.page = Page::Main;
         self.pressed = None;
+        self.read_ai_choices();
         self.wifi.send(Command::Refresh);
         self.wifi.send(Command::Scan);
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -143,6 +152,26 @@ impl SettingsPanel {
         if let Err(error) = spawned {
             eprintln!("marginalia: could not read the system details: {error}");
         }
+    }
+
+    /// The owner's plans, then one button for the services with an API key: the
+    /// one in use, else the first. Tapping it while in use moves to the next.
+    fn read_ai_choices(&mut self) {
+        self.ai = provider::current();
+        let with_key = provider::with_key();
+        let keyed = self.ai.filter(|current| with_key.contains(current)).or_else(|| with_key.first().copied());
+        self.ai_choices = provider::PLANS.into_iter().chain(keyed).collect();
+    }
+
+    fn choose_ai(&mut self, index: usize) {
+        let Some(&tapped) = self.ai_choices.get(index) else { return };
+        let with_key = provider::with_key();
+        let next = match with_key.iter().position(|&p| p == tapped) {
+            Some(position) if self.ai == Some(tapped) => with_key[(position + 1) % with_key.len()],
+            _ => tapped,
+        };
+        provider::remember(next);
+        self.read_ai_choices();
     }
 
     /// The password page for `ssid`, as tapping a new secured network opens it.
@@ -215,6 +244,10 @@ impl SettingsPanel {
         text.draw_label(canvas, Face::SansBold, UI_FONT_PX, layout.sleep_label, SLEEP_LABEL, Gray::BLACK, Align::Left);
         for (rect, choice) in layout.sleep_choices.iter().zip(SLEEP_CHOICES) {
             text_button(canvas, text, *rect, &sleep_label(choice), choice == self.settings.sleep_after_minutes);
+        }
+        text.draw_label(canvas, Face::SansBold, UI_FONT_PX, layout.ai_label, AI_LABEL, Gray::BLACK, Align::Left);
+        for (rect, &choice) in layout.ai_choices.iter().zip(&self.ai_choices) {
+            text_button(canvas, text, *rect, choice.display_name(), self.ai == Some(choice));
         }
         let details = [("Battery", &self.info.battery), ("Storage", &self.info.storage), ("Tailscale", &self.info.tailscale), ("Software", &self.info.software)];
         for (row, (label, value)) in layout.details.iter().zip(details) {
@@ -305,6 +338,10 @@ impl SettingsPanel {
                 self.settings.save();
                 SettingsInput::Repaint
             }
+            Target::Ai(index) => {
+                self.choose_ai(index);
+                SettingsInput::Repaint
+            }
             Target::ShowPassword => {
                 self.show_password = !self.show_password;
                 self.draw_password_field(canvas, text);
@@ -361,6 +398,9 @@ impl SettingsPanel {
                 }
                 if let Some(index) = layout.networks.iter().position(|row| row.contains(pos)) {
                     return Target::Network(index);
+                }
+                if let Some(index) = layout.ai_choices.iter().take(self.ai_choices.len()).position(|rect| rect.contains(pos)) {
+                    return Target::Ai(index);
                 }
                 layout.sleep_choices.iter().position(|rect| rect.contains(pos)).map_or(Target::Card, Target::Sleep)
             }
@@ -443,6 +483,8 @@ struct MainLayout {
     problem: Rect,
     sleep_label: Rect,
     sleep_choices: Vec<Rect>,
+    ai_label: Rect,
+    ai_choices: Vec<Rect>,
     details: Vec<Rect>,
 }
 
@@ -472,9 +514,15 @@ fn main_layout() -> MainLayout {
     y += LINE_HEIGHT + GAP;
     let sleep_label = Rect::new(x, y, width, LINE_HEIGHT);
     y += LINE_HEIGHT;
-    let choices = SLEEP_CHOICES.len() as f32;
-    let choice_width = (width - GAP * (choices - 1.0)) / choices;
-    let sleep_choices = (0..SLEEP_CHOICES.len()).map(|index| Rect::new(x + index as f32 * (choice_width + GAP), y, choice_width, ROW_HEIGHT)).collect();
+    let choice_row = |count: usize, y: f32| -> Vec<Rect> {
+        let choice_width = (width - GAP * (count as f32 - 1.0)) / count as f32;
+        (0..count).map(|index| Rect::new(x + index as f32 * (choice_width + GAP), y, choice_width, ROW_HEIGHT)).collect()
+    };
+    let sleep_choices = choice_row(SLEEP_CHOICES.len(), y);
+    y += ROW_HEIGHT + GAP;
+    let ai_label = Rect::new(x, y, width, LINE_HEIGHT);
+    y += LINE_HEIGHT;
+    let ai_choices = choice_row(provider::PLANS.len() + 1, y);
     y += ROW_HEIGHT + GAP * 2.0;
     let details = (0..DETAIL_ROWS)
         .map(|_| {
@@ -484,7 +532,7 @@ fn main_layout() -> MainLayout {
         })
         .collect();
     y += PADDING;
-    MainLayout { card: Rect::new(card_x(), CARD_TOP, CARD_WIDTH, y - CARD_TOP), wifi_label, wifi_toggle, scan, wifi_status, networks, problem, sleep_label, sleep_choices, details }
+    MainLayout { card: Rect::new(card_x(), CARD_TOP, CARD_WIDTH, y - CARD_TOP), wifi_label, wifi_toggle, scan, wifi_status, networks, problem, sleep_label, sleep_choices, ai_label, ai_choices, details }
 }
 
 struct PasswordLayout {

@@ -8,14 +8,25 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// Requests with thinking can take a while; the tablet waits patiently.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
-pub const MAX_OUTPUT_TOKENS: u32 = 16000;
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
+/// Thinking counts towards this too. As high as every supported service allows.
+pub const MAX_OUTPUT_TOKENS: u32 = 64_000;
 
 /// How hard the model should think; only services with an effort setting use it.
 #[derive(Debug, Clone, Copy)]
 pub enum Effort {
     Medium,
     High,
+}
+
+impl Effort {
+    /// What every service calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Effort::Medium => "medium",
+            Effort::High => "high",
+        }
+    }
 }
 
 /// One piece of the user's message.
@@ -52,6 +63,12 @@ pub struct HttpRequest {
     pub body: Value,
 }
 
+/// A request and how to read its service's response.
+struct Exchange {
+    http: HttpRequest,
+    extract: fn(&Value, &str) -> Result<Value, String>,
+}
+
 pub struct Client {
     settings: Settings,
     agent: ureq::Agent,
@@ -66,17 +83,13 @@ impl Client {
     pub fn structured(&self, prompt: Prompt) -> Result<Value, String> {
         let settings = &self.settings;
         let request = match settings.provider {
-            Provider::Anthropic => wire::anthropic::request(settings, &prompt),
-            Provider::Gemini => wire::gemini::request(settings, &prompt),
-            Provider::OpenAi | Provider::OpenRouter => wire::openai::request(settings, &prompt),
+            Provider::ClaudePlan | Provider::CodexPlan | Provider::AntigravityPlan => return wire::plan::answer(settings, &prompt),
+            Provider::Anthropic => Exchange { http: wire::anthropic::request(settings, &prompt), extract: wire::anthropic::extract },
+            Provider::Gemini => Exchange { http: wire::gemini::request(settings, &prompt), extract: wire::gemini::extract },
+            Provider::OpenAi | Provider::OpenRouter => Exchange { http: wire::openai::request(settings, &prompt), extract: wire::openai::extract },
         };
-        let response = self.send(request)?;
-        let name = settings.provider.display_name();
-        match settings.provider {
-            Provider::Anthropic => wire::anthropic::extract(&response, name),
-            Provider::Gemini => wire::gemini::extract(&response, name),
-            Provider::OpenAi | Provider::OpenRouter => wire::openai::extract(&response, name),
-        }
+        let response = self.send(request.http)?;
+        (request.extract)(&response, settings.provider.display_name())
     }
 
     fn send(&self, request: HttpRequest) -> Result<Value, String> {

@@ -116,12 +116,13 @@ pub struct NotebookView {
 impl NotebookView {
     pub fn open(id: ItemId, ctx: &mut UiContext) -> Option<Self> {
         let meta = ctx.library.document(&id)?.clone();
-        let content = ctx.store.load_notebook(&id).unwrap_or_else(|| NotebookContent::with_one_page(Template::Blank));
+        let mut content = ctx.store.load_notebook(&id).unwrap_or_else(|| NotebookContent::with_one_page(Template::Blank));
         let mode = if meta.kind == DocumentKind::AiNote { PanelMode::Instruct } else { PanelMode::Ask };
         let mut ai = AiPanel::new(mode, ctx.store.load_notes(&id));
         // AI notes exist to talk to the AI, so the panel starts open there.
         ai.visible = meta.kind == DocumentKind::AiNote;
         let page_index = meta.last_page.min(content.pages.len().saturating_sub(1));
+        ctx.store.load_page_ink(&id, content.pages.get_mut(page_index)?);
         Some(Self {
             id,
             kind: meta.kind,
@@ -134,7 +135,8 @@ impl NotebookView {
             history: History::default(),
             gesture: Gesture::Idle,
             selection: Selection::default(),
-            toolbar_open: true,
+            // Imported pages are written right up to the edge the toolbar covers.
+            toolbar_open: meta.stock.is_none(),
             popover: None,
             ai,
             corner: PageCorner::new(Side::Right),
@@ -155,6 +157,8 @@ impl NotebookView {
     fn record(&mut self) {
         let snapshot = self.page().clone();
         self.history.record(&snapshot);
+        // About to change: from here on the page's ink is saved with the notebook.
+        self.page_mut().ink_file = None;
         self.unsaved_since = Some(Instant::now());
     }
 
@@ -486,7 +490,9 @@ impl NotebookView {
             },
             Popover::Template => {
                 self.record();
-                self.page_mut().template = Template::ALL[index];
+                let page = self.page_mut();
+                page.template = Template::ALL[index];
+                page.ruling = None;
             }
         }
         Action::Redraw
@@ -495,18 +501,26 @@ impl NotebookView {
     /// Moves to `index`, creating a fresh page when going past the last one.
     pub fn go_to_page(&mut self, index: usize, ctx: &mut UiContext) -> Action {
         if index >= self.content.pages.len() {
-            let template = self.page().template;
-            self.content.pages.push(Page { template, ..Page::default() });
+            let (template, ruling) = (self.page().template, self.page().ruling);
+            self.content.pages.push(Page { template, ruling, ..Page::default() });
             self.unsaved_since = Some(Instant::now());
         }
         let index = index.min(self.content.pages.len() - 1);
         if index == self.page_index {
             return Action::None;
         }
-        self.page_index = index;
         self.history.clear();
         self.selection = Selection::default();
         self.save(ctx);
+        if self.page().ink_file.is_some() {
+            self.page_mut().strokes = Vec::new(); // unchanged, so its file still has it
+        }
+        self.page_index = index;
+        ctx.store.load_page_ink(&self.id, &mut self.content.pages[index]);
+        if let Some(meta) = ctx.library.document_mut(&self.id) {
+            meta.last_page = index;
+        }
+        ctx.save_library();
         Action::Redraw
     }
 

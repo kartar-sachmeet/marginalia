@@ -16,7 +16,7 @@
 //! folder, and everything older, or from agents that have quit, in "Archive".
 //! Replies arrive unread.
 
-use super::model::{AgentTag, DocumentKind, ItemId, Library};
+use super::model::{AgentTag, DocumentKind, DocumentMeta, ItemId, Library};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ pub const AGENTS_FOLDER_NAME: &str = "Agents";
 const HELPER_NAME_PREFIX: &str = "Helper · ";
 const ARCHIVE_FOLDER_NAME: &str = "Archive";
 const AGENT_FILE: &str = "agent.json";
+/// Touched by the hub after each copy.
+const ARRIVED_FILE: &str = ".arrived";
 const REPLIES_DIR: &str = "replies";
 const FILES_DIR: &str = "files";
 const FILES_FOLDER_NAME: &str = "Files";
@@ -62,11 +64,50 @@ struct ReplyDetails {
     title: String,
     #[serde(default)]
     finished_epoch: Option<u64>,
+    /// The page, from 1, with the owner's last prompt.
+    #[serde(default)]
+    open_page: Option<usize>,
+    /// What the agent was called when it wrote this. Its title follows its
+    /// task, so an archived reply keeps the one it was written under.
+    #[serde(default)]
+    agent_name: Option<String>,
+}
+
+/// Where an agent's reply opens, from 0: at the owner's last prompt, which is
+/// on the first page unless the hub says otherwise.
+pub fn opening_page(reply: &Path) -> usize {
+    read_details(reply).open_page.map_or(0, |page| page.saturating_sub(1))
+}
+
+/// The details the hub wrote beside `pdf`.
+fn read_details(pdf: &Path) -> ReplyDetails {
+    std::fs::read_to_string(pdf.with_extension(REPLY_DETAILS_EXTENSION)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
 /// The top "Agents" folder.
 pub fn is_agents_root(stock_id: Option<&str>) -> bool {
     stock_id == Some(ROOT_ID)
+}
+
+/// The key of the agent whose latest reply `id` is, if that agent is still
+/// working: the first folder of the reply's path inside `dir`.
+pub fn working_agent(library: &Library, id: &str, dir: &Path) -> Option<String> {
+    let document = library.document(id)?;
+    let in_root = document.parent.as_ref().and_then(|parent| library.folder(parent)).is_some_and(|folder| is_agents_root(folder.stock_id.as_deref()));
+    let reply = document.kind.book_file().filter(|_| in_root)?.strip_prefix(dir).ok()?;
+    Some(reply.components().next()?.as_os_str().to_string_lossy().into_owned())
+}
+
+/// Deletes the tablet's copy of a reply (the computer keeps its own). Without
+/// this the next sync would list the reply again.
+pub fn delete_reply(document: &DocumentMeta) {
+    if let DocumentKind::AgentReply { file } = &document.kind {
+        for path in [file.clone(), file.with_extension(REPLY_DETAILS_EXTENSION)] {
+            if let Err(error) = std::fs::remove_file(&path) {
+                eprintln!("marginalia: could not delete {}: {error}", path.display());
+            }
+        }
+    }
 }
 
 /// The "Files" folder: listed agent by agent, each reply's files in the order it named them.
@@ -80,8 +121,8 @@ pub fn is_agent_folder(stock_id: Option<&str>) -> bool {
 }
 
 /// Brings the Agents folder up to date with `dir`. Returns how many things
-/// changed (replies arrived, moved to the archive, folders made or emptied), so
-/// the caller knows to save and redraw.
+/// changed (replies arrived, moved to the archive, notes reached their agent,
+/// folders made or emptied), so the caller knows to save and redraw.
 ///
 /// Each working agent has one document in Agents, its latest reply; the files
 /// that reply changed or mentioned go to "Files". Older replies (and their
@@ -93,10 +134,14 @@ pub fn sync(library: &mut Library, dir: &Path) -> usize {
     added + usize::from(added == 0 && layout(library) != before)
 }
 
-/// Where every folder and document sits, to tell whether a sync moved anything.
-fn layout(library: &Library) -> Vec<(ItemId, String, Option<ItemId>, bool)> {
-    let folders = library.folders.iter().map(|f| (f.id.clone(), f.name.clone(), f.parent.clone(), false));
-    let documents = library.documents.iter().map(|d| (d.id.clone(), d.name.clone(), d.parent.clone(), d.unread));
+/// Where every folder and document sits and what its card says (unread, notes
+/// handed to the agent), to tell whether a sync changed anything on screen.
+fn layout(library: &Library) -> Vec<(ItemId, String, Option<ItemId>, bool, bool)> {
+    let folders = library.folders.iter().map(|f| (f.id.clone(), f.name.clone(), f.parent.clone(), false, false));
+    let documents = library.documents.iter().map(|d| {
+        let delivered = d.feedback.is_some_and(|sent| sent.delivered_at.is_some());
+        (d.id.clone(), d.name.clone(), d.parent.clone(), d.unread, delivered)
+    });
     folders.chain(documents).collect()
 }
 
@@ -123,7 +168,7 @@ fn arrange(library: &mut Library, dir: &Path) -> usize {
             let (folder, name) = if current {
                 (folders.root(library), tag.name.clone())
             } else {
-                (folders.archive(library), format!("{}{NAME_SEPARATOR}{}", tag.name, title_of(file, details)))
+                (folders.archive(library), name_under_agent(&tag, file, details))
             };
             place(library, &id, folder, &name, &tag, current);
         }
@@ -133,13 +178,18 @@ fn arrange(library: &mut Library, dir: &Path) -> usize {
                 let (id, _) = find_or_create(library, &file, &details, false);
                 note_receipt(library, &id, &file);
                 let folder = if current { folders.files(library) } else { folders.archive(library) };
-                let name = format!("{}{NAME_SEPARATOR}{}", tag.name, title_of(&file, &details));
+                let name = name_under_agent(&tag, &file, &details);
                 place(library, &id, folder, &name, &tag, current);
             }
         }
     }
     remove_empty_mirrored_folders(library);
     added
+}
+
+/// When the hub last finished copying something into `dir`.
+pub fn last_arrival(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(dir.join(ARRIVED_FILE)).and_then(|marker| marker.modified()).ok()
 }
 
 /// How many unread replies are in `folder` and the folders inside it.
@@ -174,10 +224,7 @@ fn documents_in(dir: &Path) -> Vec<(PathBuf, ReplyDetails)> {
         .map(|entry| entry.path())
         .filter(|path| path.extension().and_then(|e| e.to_str()) == Some(REPLY_EXTENSION))
         .map(|pdf| {
-            let details = std::fs::read_to_string(pdf.with_extension(REPLY_DETAILS_EXTENSION))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok())
-                .unwrap_or_default();
+            let details = read_details(&pdf);
             (pdf, details)
         })
         .collect();
@@ -220,6 +267,16 @@ fn note_receipt(library: &mut Library, id: &str, file: &Path) {
 /// What a reply or file is called on its own: its title, else its file name.
 fn title_of(file: &Path, details: &ReplyDetails) -> String {
     if details.title.is_empty() { file_stem(file) } else { details.title.clone() }
+}
+
+/// "Finish the tasks · Message 1", for folders several agents share.
+fn name_under_agent(tag: &AgentTag, file: &Path, details: &ReplyDetails) -> String {
+    let title = title_of(file, details);
+    match &details.agent_name {
+        Some(then) if tag.name.starts_with(HELPER_NAME_PREFIX) => format!("{HELPER_NAME_PREFIX}{then}{NAME_SEPARATOR}{title}"),
+        Some(then) => format!("{then}{NAME_SEPARATOR}{title}"),
+        None => format!("{}{NAME_SEPARATOR}{title}", tag.name),
+    }
 }
 
 /// Puts a document in `folder` under `name`; one that goes to the archive no
@@ -369,6 +426,36 @@ mod tests {
     }
 
     #[test]
+    fn only_a_working_agents_latest_reply_can_end_it_and_deleted_replies_stay_deleted() {
+        let dir = std::env::temp_dir().join(format!("marginalia-agents-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for reply in ["20260101T000000-a", "20260102T000000-b"] {
+            write_details(&dir.join(format!("box-t1-1/replies/{reply}.pdf")), reply);
+        }
+        std::fs::write(dir.join("box-t1-1/agent.json"), r#"{"key":"box-t1-1","name":"Site","agent":"codex","state":"live"}"#).unwrap();
+        let mut library = Library::default();
+        sync(&mut library, &dir);
+        let id_of = |library: &Library, stem: &str| library.documents.iter().find(|d| d.kind.book_file().is_some_and(|f| file_stem(f).ends_with(stem))).map(|d| d.id.clone());
+        let (old, latest) = (id_of(&library, "-a").unwrap(), id_of(&library, "-b").unwrap());
+        assert_eq!(working_agent(&library, &latest, &dir).as_deref(), Some("box-t1-1"));
+        assert_eq!(working_agent(&library, &old, &dir), None);
+
+        delete_reply(library.document(&old).unwrap());
+        sync(&mut library, &dir);
+        assert!(id_of(&library, "-a").is_none() && id_of(&library, "-b").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replies_open_at_the_last_prompt() {
+        let pdf = std::env::temp_dir().join(format!("marginalia-opening-test-{}.pdf", std::process::id()));
+        assert_eq!(opening_page(&pdf), 0, "no details: the prompt is at the top");
+        std::fs::write(pdf.with_extension("json"), r#"{"title":"Plan","open_page":7}"#).unwrap();
+        assert_eq!(opening_page(&pdf), 6);
+        std::fs::remove_file(pdf.with_extension("json")).unwrap();
+    }
+
+    #[test]
     fn keeps_the_latest_reply_and_archives_the_rest() {
         let dir = std::env::temp_dir().join(format!("marginalia-agents-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -379,11 +466,16 @@ mod tests {
         write_agent(&dir, "gone", r#"{"key":"gone","name":"old","agent":"claude-code","state":"ended"}"#, &[("4-d", "Done")]);
         write_agent(&dir, "orphan", r#"{"key":"orphan","name":"sub","agent":"codex","parent":"gone","state":"live"}"#, &[("5-e", "Sub done")]);
 
+        let earlier = dir.join("lead").join(REPLIES_DIR).join("0-z.pdf");
+        write_details(&earlier, "Sketch");
+        std::fs::write(earlier.with_extension("json"), r#"{"title":"Sketch","agent_name":"outline"}"#).unwrap();
+
         let mut library = Library::default();
-        assert_eq!(sync(&mut library, &dir), 5, "replies, not their files");
+        assert_eq!(sync(&mut library, &dir), 6, "replies, not their files");
         assert_eq!(sync(&mut library, &dir), 0, "a second sync changes nothing");
         assert_eq!(path_of(&library, "paper"), "Agents", "the latest reply is named after its agent");
         assert_eq!(path_of(&library, "paper · First plan"), "Agents/Archive");
+        assert_eq!(path_of(&library, "outline · Sketch"), "Agents/Archive", "archived under the agent's title back then");
         assert_eq!(path_of(&library, "paper · x.md"), "Agents/Files");
         assert_eq!(path_of(&library, "paper · y.rs"), "Agents/Archive");
         assert_eq!(path_of(&library, "Helper · fix"), "Agents", "helpers sit beside their agent");
@@ -405,6 +497,14 @@ mod tests {
         assert!(sync(&mut library, &dir) > 0, "moving to the archive counts as a change");
         assert!(library.documents.iter().all(|d| d.name != "paper · First plan"), "removed on the computer");
         assert_eq!(path_of(&library, "Helper · fix · Fixed it"), "Agents/Archive", "an agent that quit goes to the archive");
+
+        let paper = library.documents.iter().find(|d| d.name == "paper").unwrap().id.clone();
+        library.document_mut(&paper).unwrap().feedback = Some(super::super::model::SentFeedback { ink: 1, sent_at: 1_900_000_100, delivered_at: None });
+        assert_eq!(sync(&mut library, &dir), 0, "nothing new while the notes are on their way");
+        let receipt = dir.join("lead").join(REPLIES_DIR).join(format!("2-b{}", crate::feedback::RECEIPT_SUFFIX));
+        std::fs::write(receipt, r#"{"sent_at":1900000100,"delivered_epoch":1900000105}"#).unwrap();
+        assert!(sync(&mut library, &dir) > 0, "a receipt alone is a change to show");
+        assert_eq!(library.document(&paper).and_then(|d| d.feedback).and_then(|sent| sent.delivered_at), Some(1_900_000_105));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

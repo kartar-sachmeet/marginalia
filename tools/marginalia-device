@@ -7,9 +7,13 @@
 #                                   limit (0 = none) and display latency tracing
 #   marginalia-device stop          quit Marginalia (the stock UI comes back)
 #   marginalia-device log           show Marginalia's log from the tablet
+#   marginalia-device import-notes  copy the stock app's notebooks, and handwriting on its
+#                                   books, into Marginalia's Old notes folder; again later
+#                                   for what is new
 #   marginalia-device push-config   copy ~/.config/marginalia/config.json (AI keys) to the tablet
 #
-#   RM_HOST  tablet address (default 10.11.99.1)
+#   RM_HOST  tablet address (default 10.11.99.1, the USB cable)
+#   RM_PORT  its SSH port (default 22; over Tailscale: RM_HOST=marginalia-tablet RM_PORT=2222)
 #   RM_TZ    time zone for the clock, e.g. Asia/Kolkata (default: this computer's)
 set -euo pipefail
 
@@ -17,7 +21,9 @@ readonly ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 readonly RM_HOST="${RM_HOST:-10.11.99.1}"
 readonly INSTALL_DIR=/home/root/marginalia
 readonly BUILD_DIR="$ROOT/target/rm2"
-readonly SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5)
+readonly RM_PORT="${RM_PORT:-22}"
+# -o Port works for both ssh and scp (whose -p/-P flags differ).
+readonly SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o "Port=$RM_PORT")
 readonly FILES=(marginalia marginalia-display run-on-tablet.sh)
 # The same file the emulator reads; it holds API keys, so it stays private on both ends.
 readonly LOCAL_CONFIG="$HOME/.config/marginalia/config.json"
@@ -112,6 +118,17 @@ cmd_start() {
 cmd_stop() { tablet "killall marginalia 2>/dev/null; true"; }
 cmd_log() { tablet "cat $INSTALL_DIR/marginalia.log"; }
 
+# Marginalia keeps the library in memory while it runs and would write over the
+# imported one, so it is stopped first and started again after.
+cmd_import_notes() {
+  local was_running
+  was_running="$(tablet "ps | grep -q '[r]un-on-tablet' && echo yes || true")"
+  stop_previous_run
+  tablet "cd /home/root/.local/share/marginalia && [ ! -f library.json ] || cp library.json library.before-import.json"
+  tablet "$INSTALL_DIR/marginalia --import-notes"
+  [[ -z "$was_running" ]] || cmd_start
+}
+
 cmd_push_config() {
   [[ -f "$LOCAL_CONFIG" ]] || { echo "no $LOCAL_CONFIG; create it first (see README, AI setup)" >&2; exit 1; }
   # Catch a stray comma before the tablet quietly ignores the file; jq reports only the position.
@@ -130,6 +147,7 @@ case "${1:-}" in
   start) cmd_start "${2:-0}" "${3:-}" ;;
   stop) cmd_stop ;;
   log) cmd_log ;;
+  import-notes) cmd_import_notes ;;
   push-config) cmd_push_config ;;
-  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

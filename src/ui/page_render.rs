@@ -2,46 +2,51 @@
 
 use crate::geometry::{Point, Rect};
 use crate::gfx::{Canvas, Face, Gray, TextRenderer};
+use crate::library::model::Ruling;
 use crate::library::{Page, Template, TextItem};
 
 const LINE_SPACING_PX: f32 = 68.0;
 const GRID_SPACING_PX: f32 = 56.0;
 const DOT_SPACING_PX: f32 = 56.0;
+/// Guards against a damaged file asking for endless lines.
+const MIN_SPACING_PX: f32 = 8.0;
 const DOT_RADIUS: f32 = 2.0;
 const TEMPLATE_TOP_MARGIN: f32 = 180.0;
 const TEMPLATE_LINE_WIDTH: f32 = 1.5;
 
-pub fn draw_template(canvas: &mut Canvas, template: Template, area: Rect) {
+pub fn draw_template(canvas: &mut Canvas, template: Template, ruling: Option<Ruling>, area: Rect) {
+    let row_spacing = |usual: f32| ruling.map_or(usual, |r| r.spacing).max(MIN_SPACING_PX);
+    let first_row = |usual: f32| area.y + ruling.map_or(usual, |r| r.first);
     match template {
         Template::Blank => {}
         Template::Lined => {
-            let mut y = area.y + TEMPLATE_TOP_MARGIN;
+            let mut y = first_row(TEMPLATE_TOP_MARGIN);
             while y < area.bottom() {
                 canvas.line(Point::new(area.x, y), Point::new(area.right(), y), Gray::LIGHT, TEMPLATE_LINE_WIDTH);
-                y += LINE_SPACING_PX;
+                y += row_spacing(LINE_SPACING_PX);
             }
         }
         Template::Grid => {
             let mut x = area.x;
             while x < area.right() {
                 canvas.line(Point::new(x, area.y), Point::new(x, area.bottom()), Gray::FAINT, TEMPLATE_LINE_WIDTH);
-                x += GRID_SPACING_PX;
+                x += row_spacing(GRID_SPACING_PX);
             }
-            let mut y = area.y;
+            let mut y = first_row(0.0);
             while y < area.bottom() {
                 canvas.line(Point::new(area.x, y), Point::new(area.right(), y), Gray::FAINT, TEMPLATE_LINE_WIDTH);
-                y += GRID_SPACING_PX;
+                y += row_spacing(GRID_SPACING_PX);
             }
         }
         Template::Dots => {
-            let mut y = area.y + DOT_SPACING_PX;
+            let mut y = first_row(DOT_SPACING_PX);
             while y < area.bottom() {
                 let mut x = area.x + DOT_SPACING_PX;
                 while x < area.right() {
                     canvas.fill_circle(Point::new(x, y), DOT_RADIUS, Gray::MID);
-                    x += DOT_SPACING_PX;
+                    x += row_spacing(DOT_SPACING_PX);
                 }
-                y += DOT_SPACING_PX;
+                y += row_spacing(DOT_SPACING_PX);
             }
         }
     }
@@ -55,7 +60,7 @@ pub fn draw_text_item(canvas: &mut Canvas, text: &mut TextRenderer, item: &TextI
 
 pub fn draw_page(canvas: &mut Canvas, text: &mut TextRenderer, page: &Page) {
     canvas.clear(Gray::WHITE);
-    draw_template(canvas, page.template, canvas.bounds());
+    draw_template(canvas, page.template, page.ruling, canvas.bounds());
     for stroke in &page.strokes {
         stroke.render(canvas);
     }

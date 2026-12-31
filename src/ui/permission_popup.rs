@@ -23,7 +23,7 @@ use std::time::{Instant, SystemTime};
 const PROMPTS_FILE: &str = "prompts.json";
 const DISMISSED_FILE: &str = "agents-dismissed.json";
 const ANSWER_KIND: &str = "answer";
-const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 const CARD_WIDTH: f32 = 1180.0;
 const CARD_TOP: f32 = 170.0;
@@ -148,12 +148,12 @@ impl PermissionPopups {
         if modified == self.modified {
             return false;
         }
+        let file = std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str::<PromptsFile>(&text).ok());
+        if file.is_none() && modified.is_some() {
+            return false; // still being copied in: read it at the next look
+        }
         self.modified = modified;
-        self.prompts = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<PromptsFile>(&text).ok())
-            .map(|file| file.prompts)
-            .unwrap_or_default();
+        self.prompts = file.map(|file| file.prompts).unwrap_or_default();
         let still_waiting = |id: &str| self.prompts.iter().any(|prompt| prompt.id == id);
         if self.shown.as_ref().is_some_and(|(prompt, _)| !still_waiting(&prompt.id)) {
             self.shown = None;

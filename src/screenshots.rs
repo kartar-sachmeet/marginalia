@@ -20,6 +20,9 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
     if let Some(which) = scene.strip_prefix("lock").map(|rest| rest.trim_start_matches(':')) {
         return render_lock_screen(which, out);
     }
+    if let Some(spec) = scene.strip_prefix("document:") {
+        return render_document(spec, out);
+    }
     let home = std::env::temp_dir().join(format!("marginalia-scene-{scene}-{}-{}", std::process::id(), crate::library::model::now_seconds()));
     std::fs::create_dir_all(home.join("books"))?;
     write_sample_epub(&home.join("books/the-quiet-archive.epub"))?;
@@ -52,6 +55,11 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
     if let Some((inbox, _)) = &agents {
         copy_dir(inbox, &home.join("agents")).with_context(|| format!("copying {}", inbox.display()))?;
     }
+    // `new-agent` opens the New agent page with sample machines and a written task.
+    if scene == "new-agent" {
+        std::fs::create_dir_all(home.join("agents"))?;
+        std::fs::write(home.join("agents/launch.json"), SAMPLE_LAUNCH)?;
+    }
     // `permission` puts up a sample permission prompt over the library.
     if scene == "permission" {
         std::fs::create_dir_all(home.join("agents"))?;
@@ -80,6 +88,17 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
         settle(&mut app);
         if page == "-password" {
             app.show_settings_password("Library");
+        }
+        app.frame();
+        app.canvas().save_png(out)?;
+        println!("{scene}: wrote {}", out.display());
+        return Ok(());
+    }
+    if scene == "new-agent" {
+        app.start_new_agent();
+        settle(&mut app);
+        for line in 0..3 {
+            stroke(&mut app, &scribble(120.0, 1200.0 + line as f32 * 80.0, 900.0 - line as f32 * 200.0), PenEnd::Tip);
         }
         app.frame();
         app.canvas().save_png(out)?;
@@ -199,6 +218,21 @@ fn parse_article_scene(spec: &str) -> anyhow::Result<(PathBuf, usize)> {
         Some((file, page)) if page.parse::<usize>().is_ok() => Ok((PathBuf::from(file), page.parse()?)),
         _ => Ok((PathBuf::from(spec), 1)),
     }
+}
+
+/// `document:<id>[:<page>]`: a document of the library in `MARGINALIA_HOME`, e.g. to
+/// check notes copied from the stock app. Opening it remembers the page, as usual.
+fn render_document(spec: &str, out: &Path) -> anyhow::Result<()> {
+    let (id, page) = parse_article_scene(spec)?;
+    let id = id.to_string_lossy().into_owned();
+    let mut ctx = crate::build_context()?;
+    let document = ctx.library.document_mut(&id).with_context(|| format!("no document {id}"))?;
+    document.last_page = page.saturating_sub(1);
+    document.position = Some(crate::reader::Position::chapter_start(document.last_page));
+    let mut app = App::new(ctx);
+    app.open_document(id);
+    settle_pdf(&mut app);
+    app.canvas().save_png(out)
 }
 
 /// Grid slots on the seeded home screen: three folders come first, then documents.
@@ -515,6 +549,8 @@ fn settle_pdf(app: &mut App) {
         settle(app);
     }
 }
+
+const SAMPLE_LAUNCH: &str = r#"{"machines":[{"name":"laptop","reachable":true,"agents":["claude-code","codex","antigravity","grok"],"spaces":[{"id":"sp0","name":"Coding"},{"id":"sp1","name":"Management"},{"id":"sp2","name":"Funding"},{"id":"sp3","name":"Opportunities"},{"id":"sp4","name":"Outside work"},{"id":"sp5","name":"Mathematics"},{"id":"sp6","name":"Learning"},{"id":"sp7","name":"Kept"}],"folders":[{"path":"/home/me/Documents/Misc","name":"Documents/Misc"},{"path":"/home/me/Documents/Projects","name":"Documents/Projects"}]},{"name":"desktop","reachable":false,"agents":[],"spaces":[],"folders":[]}]}"#;
 
 const SAMPLE_PROMPT: &str = r#"{"prompts":[{"id":"sample","agent_key":"zenbox-t9-0","address":"t9","name":"Marginalia","agent":"claude-code","title":"Bash command","kind":"permission","context":["Bash command","cargo test --release --features emulator","Run the whole test suite with the emulator backend","Do you want to proceed?"],"options":["Yes","Yes, and don't ask again for cargo test commands in /home/me/Projects/marginalia","No, and tell Claude what to do differently (esc)"]}]}"#;
 

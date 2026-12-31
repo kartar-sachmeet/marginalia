@@ -42,6 +42,11 @@ impl PdfFile {
         self.pdf.pages().len()
     }
 
+    /// Page `index`'s width and height in PDF points, as displayed.
+    pub fn page_size(&self, index: usize) -> Option<(f32, f32)> {
+        self.pdf.pages().get(index).map(|page| page.render_dimensions())
+    }
+
     /// The title from the document's info dictionary, if it has a useful one.
     pub fn title(&self) -> Option<String> {
         let raw = self.pdf.metadata().title.as_deref()?;

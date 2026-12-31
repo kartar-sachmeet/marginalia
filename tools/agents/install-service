@@ -9,5 +9,7 @@ mkdir -p "$unit_dir"
 # The service gets this shell's PATH, so it finds uv, hc and ssh as you do.
 sed -e "s|@REPOSITORY@|$repository|" -e "s|@PATH@|$PATH|" "$repository/tools/agents/marginalia-hub.service" > "$unit_dir/marginalia-hub.service"
 systemctl --user daemon-reload
-systemctl --user enable --now marginalia-hub
+systemctl --user enable marginalia-hub
+# Restarted, so one already running picks up a new version (or a moved repository).
+systemctl --user restart marginalia-hub
 systemctl --user --no-pager status marginalia-hub | head -n 5

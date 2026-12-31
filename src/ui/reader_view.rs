@@ -77,7 +77,7 @@ const FEEDBACK_EMPTY_NOTE: &str = "Write on the reply first, then tap Send";
 const FEEDBACK_ALREADY_SENT_NOTE: &str = "Already sent · write more to send again";
 const FEEDBACK_FAILED_NOTE: &str = "Could not send: see the log";
 /// How often an open reply looks for the hub's receipt while its notes are on the way.
-const RECEIPT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const RECEIPT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 enum Gesture {
     Idle,
@@ -128,8 +128,6 @@ pub struct ReaderView {
     agent_reply: Option<String>,
     feedback_requested: bool,
     feedback_note: Option<(Instant, String)>,
-    /// The agent's folder name, for "Sent to …".
-    agent_name: String,
     receipt_checked: Instant,
     last_progress: (usize, usize),
     /// How long the last reflow took to show the first page, shown briefly in the footer.
@@ -173,9 +171,9 @@ impl ReaderView {
                 (Pages::Pdf(pdf), position)
             }
             DocumentKind::AgentReply { file } => {
-                // Always the last page: the Notes page, right after the reply's conclusion.
-                let last_page = Position::chapter_start(usize::MAX);
-                let (pdf, position) = PdfPages::open(file, meta.name.clone(), last_page).map_err(|e| e.to_string())?;
+                // Always at the owner's last prompt, to read on from what they asked.
+                let last_prompt = Position::chapter_start(crate::library::agents::opening_page(file));
+                let (pdf, position) = PdfPages::open(file, meta.name.clone(), last_prompt).map_err(|e| e.to_string())?;
                 (Pages::Pdf(pdf), position)
             }
             _ => return Err("not a book".into()),
@@ -203,7 +201,6 @@ impl ReaderView {
             },
             feedback_requested: false,
             feedback_note: None,
-            agent_name: meta.agent.as_ref().map(|agent| agent.name.clone()).unwrap_or_default(),
             receipt_checked: Instant::now() - RECEIPT_CHECK_INTERVAL,
             last_progress: (0, 0),
             last_reflow_ms: None,
@@ -404,7 +401,7 @@ impl ReaderView {
             return Action::TurnedPage;
         }
         if std::mem::take(&mut self.feedback_requested) {
-            // Sent: back to where the reply was opened from; its card says it's waiting on the agent.
+            // Sent: back to where the reply was opened from; its card says it's waiting on the agent until it's handed over.
             return if self.send_feedback(ctx) { Action::Back } else { Action::Redraw };
         }
         action
@@ -446,10 +443,6 @@ impl ReaderView {
 
     fn sent_feedback(&self, ctx: &UiContext) -> Option<crate::library::model::SentFeedback> {
         ctx.library.document(&self.id).and_then(|meta| meta.feedback)
-    }
-
-    fn agent_label(&self) -> &str {
-        if self.agent_name.is_empty() { "the agent" } else { &self.agent_name }
     }
 
     /// Notes on their way to the agent: looks for the hub's receipt now and then.
@@ -1250,11 +1243,10 @@ impl ReaderView {
             label.push_str(&format!("  ·  page ready in {ms} ms"));
         }
         let sent = self.sent_feedback(ctx).filter(|_| self.agent_reply.is_some());
-        if let Some(sent) = sent {
-            label.push_str(&format!("  ·  waiting on {}", self.agent_label()));
-            if let Some(at) = sent.delivered_at {
-                label.push_str(&format!(" · sent {}", crate::device_status::clock_label_at(at)));
-            }
+        match sent.map(|sent| sent.delivered_at) {
+            Some(Some(at)) => label.push_str(&format!("  ·  notes sent {}", crate::device_status::clock_label_at(at))),
+            Some(None) => label.push_str("  ·  waiting on the agent"),
+            None => {}
         }
         // What Send just did stands out: black and bold, where the page number was.
         let (face, colour) = match &self.feedback_note {

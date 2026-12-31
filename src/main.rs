@@ -35,6 +35,8 @@ usage:
   marginalia --device                 run on the reMarkable (stock UI must be stopped;
                                       use tools/marginalia-device)
   marginalia --import <book>          copy an .epub or .pdf into the library
+  marginalia --import-notes [<dir>]   copy the stock app's notebooks, and handwriting on
+                                      its books, into the library (Marginalia stopped)
   marginalia --clip <url> [<dir>]     save a web article (text, photos, charts) as an
                                       epub in the Web articles folder, or in <dir>
   marginalia --board [<tablet ip>]   share the board open on the tablet: write on both,
@@ -44,7 +46,8 @@ usage:
                                       lasso, reader, reader-settings, contents, reader-notes,
                                       reader-magnifier, ai-panel, ai-note, tablet,
                                       tablet-connected, pdf, pdf-magnifier, pdf-zoom, pdf-pinching, library-pdf, lock[:<n>|:all],
-                                      pdf:<file.pdf>[:<page>], agents:<hub inbox>[:<folder>])
+                                      pdf:<file.pdf>[:<page>], agents:<hub inbox>[:<folder>],
+                                      document:<id>[:<page>])
   marginalia --feedback-pages <reply.pdf> <notes.json> <out-dir>
                                       draw the pages of an agent's reply written on, as
                                       PNGs for the agent hub; prints their paths";
@@ -58,6 +61,8 @@ fn main() -> anyhow::Result<()> {
         [] => run_emulator(),
         ["--device"] => run_device(),
         ["--import", path] => import(PathBuf::from(path)),
+        ["--import-notes"] => import_notes(&config::stock_library_dir()),
+        ["--import-notes", dir] => import_notes(&PathBuf::from(dir)),
         ["--screenshot", scene, out] => screenshots::render(scene, &PathBuf::from(out)),
         ["--feedback-pages", pdf, notes, out_dir] => feedback::run(&PathBuf::from(pdf), &PathBuf::from(notes), &PathBuf::from(out_dir)),
         ["--board"] => run_board(None),
@@ -91,6 +96,23 @@ fn import(path: PathBuf) -> anyhow::Result<()> {
     let added = store.import_new_books(&mut library);
     store.save_library(&library)?;
     println!("imported {} ({added} new) into {}", copied.display(), store.root().display());
+    Ok(())
+}
+
+/// Prints what was copied; problems with single pages don't stop the rest.
+fn import_notes(stock_dir: &std::path::Path) -> anyhow::Result<()> {
+    let store = library::Store::open(config::data_dir())?;
+    let mut library = store.load_library();
+    let report = library::import_notes::run(&store, &mut library, stock_dir);
+    store.save_library(&library)?;
+    println!("copied {} notebooks ({} pages) and handwriting on {} books ({} pages): {} strokes", report.notebooks, report.notebook_pages, report.books, report.book_pages, report.strokes);
+    println!("{} already up to date", report.unchanged);
+    for name in &report.kept {
+        println!("kept as edited in Marginalia, though it also changed in the stock app: {name}");
+    }
+    for problem in &report.problems {
+        println!("problem: {problem}");
+    }
     Ok(())
 }
 

@@ -125,6 +125,15 @@ impl Stroke {
         (self.width * factor).max(self.width * MIN_WIDTH_FACTOR)
     }
 
+    /// The pressure at which `width_at` gives `width` (for ink made elsewhere).
+    pub fn pressure_for_width(&self, width: f32) -> f32 {
+        let response = self.tool.pressure_response();
+        if response == 0.0 || self.width <= 0.0 {
+            return NEUTRAL_PRESSURE;
+        }
+        NEUTRAL_PRESSURE + (width / self.width - 1.0) / (response * 2.0)
+    }
+
     /// Renders the whole stroke.
     pub fn render(&self, canvas: &mut Canvas) {
         if self.points.len() == 1 {
