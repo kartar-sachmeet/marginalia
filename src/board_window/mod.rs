@@ -68,7 +68,6 @@ struct Desk {
     painter: Painter,
     /// The board as recorded; the overlay goes on a copy.
     board_pixels: Pixmap,
-    color: PenColor,
     /// A wheel scroll not yet sent: the top it reached, and when.
     pending_top: Option<(f32, Instant)>,
     drag: Option<PictureDrag>,
@@ -83,7 +82,6 @@ impl Desk {
             session: Session::new(board, 'd'),
             painter: Painter::new(BLACKBOARD),
             board_pixels: Pixmap::new(FRAME_WIDTH, FRAME_HEIGHT).expect("frame size is non-zero"),
-            color: PenColor::White,
             pending_top: None,
             drag: None,
             recorder: None,
@@ -124,7 +122,7 @@ impl Desk {
     // ----- actions ------------------------------------------------------------
 
     fn pen_down(&mut self, at: Point) {
-        let applied = self.session.begin_stroke(self.color, self.view().to_board(at), NORMAL_PRESSURE);
+        let applied = self.session.begin_stroke(self.view().to_board(at), NORMAL_PRESSURE);
         self.show(&applied);
     }
 
@@ -257,7 +255,7 @@ impl Desk {
         for (index, color) in PenColor::ALL.into_iter().enumerate() {
             let center = Self::swatch_center(index);
             fill_circle(&mut frame, center, SWATCH_RADIUS, color.on_blackboard());
-            if color == self.color {
+            if color == self.session.pen() {
                 stroke_circle(&mut frame, center, SWATCH_RADIUS + 6.0, PenColor::White.on_blackboard());
             }
         }
@@ -308,9 +306,15 @@ impl Desk {
 
 // ----- the window -------------------------------------------------------------
 
+/// `host` is an IP address, with a port when it is the near end of a tunnel.
+fn board_address(host: &str) -> anyhow::Result<SocketAddr> {
+    let with_port = host.parse::<SocketAddr>().ok();
+    let plain = || host.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, BOARD_PORT));
+    with_port.map_or_else(plain, Ok).with_context(|| format!("{host} is not an IP address"))
+}
+
 pub fn run(host: &str) -> anyhow::Result<()> {
-    let ip: IpAddr = host.parse().with_context(|| format!("{host} is not an IP address"))?;
-    let connector = Connector::start(SocketAddr::new(ip, BOARD_PORT));
+    let connector = Connector::start(board_address(host)?);
     let options = WindowOptions { resize: true, scale_mode: SCALE_MODE, ..WindowOptions::default() };
     let size = (FRAME_WIDTH as usize, FRAME_HEIGHT as usize);
     let mut window = Window::new("Marginalia board", size.0 / INITIAL_WINDOW_DIVISOR, size.1 / INITIAL_WINDOW_DIVISOR, options)?;
@@ -366,7 +370,7 @@ impl MouseState {
         match (self.left, left) {
             (false, true) => {
                 if let Some(color) = Desk::swatch_at(self.at) {
-                    desk.color = color;
+                    desk.session.pick_pen(color);
                 } else if shift && desk.start_drag(self.at) {
                     self.dragging_picture = true;
                 } else {
@@ -412,7 +416,7 @@ fn handle_keys(window: &Window, desk: &mut Desk, mouse: Point) {
             key => {
                 let number = [Key::Key1, Key::Key2, Key::Key3, Key::Key4, Key::Key5, Key::Key6].iter().position(|k| *k == key);
                 if let Some(color) = number.and_then(|index| PenColor::ALL.get(index)) {
-                    desk.color = *color;
+                    desk.session.pick_pen(*color);
                 }
             }
         }
@@ -457,7 +461,7 @@ pub fn screenshot(out: &Path) -> anyhow::Result<()> {
         (0..=40).map(|i| from + (to - from) * i as f32 / 40.0).map(|x| Point::new(x, f(x))).collect()
     };
     let draw = |desk: &mut Desk, color: PenColor, points: Vec<Point>| {
-        desk.color = color;
+        desk.session.pick_pen(color);
         let view = desk.view();
         desk.pen_down(view.to_screen(points[0]));
         for p in &points[1..] {
@@ -478,7 +482,7 @@ pub fn screenshot(out: &Path) -> anyhow::Result<()> {
     picture.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
     desk.session.add_image(Rect::new(1000.0, 250.0, 320.0, 200.0), png);
     desk.repaint();
-    desk.color = PenColor::Blue;
+    desk.session.pick_pen(PenColor::Blue);
     desk.say("Saved ~/Videos/Marginalia/board-sample.mp4");
     desk.compose().save_png(out)?;
     Ok(())

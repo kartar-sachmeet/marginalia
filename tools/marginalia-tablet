@@ -94,6 +94,8 @@ build_board_window() {
 # The window closes itself when the tablet leaves the board.
 open_board_window() {
   board_window_open && return
+  # The agent hub opens it too, and by Tailscale as well; one window is enough.
+  systemctl --user is-active --quiet marginalia-hub 2>/dev/null && return
   log "a board is open on the tablet: opening the board window"
   "$MARGINALIA_BINARY" --board "$RM_HOST" &
   BOARD_PID=$!

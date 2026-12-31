@@ -8,11 +8,17 @@
 # mouse, Shift+drag moves one, R records the board and microphone to
 # ~/Videos/Marginalia.
 #
-#   RM_HOST  tablet address (default 10.11.99.1)
+# The agent hub opens this window by itself when a board opens on the tablet;
+# use this to bring it back after closing it.
+#
+#   RM_HOST  connect straight to this address, without the hub's SSH tunnel
+#            (which finds the tablet over USB or Tailscale)
 set -euo pipefail
 
 readonly ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-readonly RM_HOST="${RM_HOST:-10.11.99.1}"
 
 cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
-exec "$ROOT/target/release/marginalia" --board "$RM_HOST"
+if [[ -n "${RM_HOST:-}" ]]; then
+  exec "$ROOT/target/release/marginalia" --board "$RM_HOST"
+fi
+exec "$ROOT/tools/agents/hub" board

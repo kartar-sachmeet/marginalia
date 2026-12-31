@@ -42,6 +42,18 @@ pub enum PenColor {
 impl PenColor {
     pub const ALL: [PenColor; 6] = [PenColor::White, PenColor::Yellow, PenColor::Green, PenColor::Blue, PenColor::Pink, PenColor::Orange];
 
+    /// Tells the pens apart where they are only grays.
+    pub fn initial(self) -> &'static str {
+        match self {
+            PenColor::White => "W",
+            PenColor::Yellow => "Y",
+            PenColor::Green => "G",
+            PenColor::Blue => "B",
+            PenColor::Pink => "P",
+            PenColor::Orange => "O",
+        }
+    }
+
     /// On the computer's black board.
     pub fn on_blackboard(self) -> [u8; 3] {
         match self {
@@ -104,6 +116,8 @@ pub enum Change {
     AddImage(BoardImage),
     MoveImage { id: String, rect: Rect },
     Scroll { top: f32 },
+    /// Another pen was picked; both sides write with the same one.
+    Pen { color: PenColor },
 }
 
 /// What applying a change means for the screen.
@@ -142,6 +156,8 @@ impl Board {
                 None => return Applied::Nothing,
             },
             Change::Scroll { top } => self.top = top.max(0.0),
+            // The session's, not the board's.
+            Change::Pen { .. } => return Applied::Nothing,
         }
         Applied::Redraw
     }

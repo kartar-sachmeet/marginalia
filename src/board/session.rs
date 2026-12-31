@@ -23,12 +23,14 @@ pub struct Session {
     /// board arrives: those changes are already on their way over there.
     made_since_connect: Vec<String>,
     unsaved: bool,
+    /// The pen both sides write with.
+    pen: PenColor,
 }
 
 impl Session {
     /// `side` marks this side's ids: 't' for the tablet, 'd' for the desktop.
     pub fn new(board: Board, side: char) -> Self {
-        Self { board, ids: IdMaker::new(side), mine: Vec::new(), drawing: None, link: None, made_since_connect: Vec::new(), unsaved: false }
+        Self { board, ids: IdMaker::new(side), mine: Vec::new(), drawing: None, link: None, made_since_connect: Vec::new(), unsaved: false, pen: PenColor::default() }
     }
 
     pub fn board(&self) -> &Board {
@@ -40,6 +42,7 @@ impl Session {
     pub fn connect(&mut self, link: Link, send_board: bool) {
         if send_board {
             link.send(Change::Snapshot(self.board.clone()));
+            link.send(Change::Pen { color: self.pen });
         }
         self.made_since_connect.clear();
         self.link = Some(link);
@@ -49,12 +52,24 @@ impl Session {
         self.link.as_ref().is_some_and(Link::is_alive)
     }
 
-    pub fn begin_stroke(&mut self, color: PenColor, at: Point, pressure: f32) -> Applied {
+    pub fn pen(&self) -> PenColor {
+        self.pen
+    }
+
+    /// Picks the pen on both sides.
+    pub fn pick_pen(&mut self, color: PenColor) {
+        self.pen = color;
+        if let Some(link) = &self.link {
+            link.send(Change::Pen { color });
+        }
+    }
+
+    pub fn begin_stroke(&mut self, at: Point, pressure: f32) -> Applied {
         let id = self.ids.make();
         self.drawing = Some(id.clone());
         self.mine.push(id.clone());
         self.made_since_connect.push(id.clone());
-        self.commit(Change::Begin { id, color, width: BOARD_PEN_WIDTH, point: StrokePoint { x: at.x, y: at.y, pressure } })
+        self.commit(Change::Begin { id, color: self.pen, width: BOARD_PEN_WIDTH, point: StrokePoint { x: at.x, y: at.y, pressure } })
     }
 
     pub fn extend_stroke(&mut self, at: Point, pressure: f32) -> Applied {
@@ -119,13 +134,17 @@ impl Session {
     pub fn receive(&mut self) -> Vec<Applied> {
         let Some(link) = &self.link else { return Vec::new() };
         let changes = link.received();
-        if !changes.is_empty() {
+        if changes.iter().any(|change| !matches!(change, Change::Pen { .. })) {
             self.unsaved = true;
         }
         changes
             .into_iter()
             .map(|change| match change {
                 Change::Snapshot(board) => self.adopt(board),
+                Change::Pen { color } => {
+                    self.pen = color;
+                    Applied::Redraw
+                }
                 change => self.board.apply(change),
             })
             .collect()
@@ -166,10 +185,11 @@ mod tests {
     #[test]
     fn undo_takes_back_only_this_sides_strokes() {
         let mut session = Session::new(Board::default(), 't');
-        session.begin_stroke(PenColor::White, Point::new(10.0, 10.0), 0.5);
+        session.begin_stroke(Point::new(10.0, 10.0), 0.5);
         session.extend_stroke(Point::new(20.0, 20.0), 0.5);
         session.end_stroke();
-        session.begin_stroke(PenColor::Green, Point::new(500.0, 500.0), 0.5);
+        session.pick_pen(PenColor::Green);
+        session.begin_stroke(Point::new(500.0, 500.0), 0.5);
         session.end_stroke();
         assert_eq!(session.board().strokes.len(), 2);
         assert!(session.undo());
@@ -182,10 +202,34 @@ mod tests {
     #[test]
     fn scrolling_stops_a_screen_past_the_content() {
         let mut session = Session::new(Board::default(), 'd');
-        session.begin_stroke(PenColor::White, Point::new(10.0, 3000.0), 0.5);
+        session.begin_stroke(Point::new(10.0, 3000.0), 0.5);
         session.scroll_to(99_999.0);
         assert_eq!(session.board().top, 3000.0);
         session.scroll_to(-50.0);
         assert_eq!(session.board().top, 0.0);
+    }
+
+    #[test]
+    fn a_pen_picked_on_either_side_is_picked_on_both() {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let far = listener.accept().unwrap().0;
+        let (mut tablet, mut computer) = (Session::new(Board::default(), 't'), Session::new(Board::default(), 'd'));
+        let receive = |session: &mut Session, wanted: PenColor| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while session.pen() != wanted {
+                assert!(std::time::Instant::now() < deadline, "the pen never arrived");
+                session.receive();
+            }
+        };
+        tablet.pick_pen(PenColor::Yellow);
+        computer.connect(Link::over(near).unwrap(), false);
+        tablet.connect(Link::over(far).unwrap(), true);
+        receive(&mut computer, PenColor::Yellow);
+        computer.pick_pen(PenColor::Blue);
+        receive(&mut tablet, PenColor::Blue);
+        tablet.begin_stroke(Point::new(1.0, 1.0), 0.5);
+        assert_eq!(tablet.board().strokes[0].color, PenColor::Blue);
     }
 }

@@ -59,7 +59,6 @@ pub struct BoardView {
     listener: Option<Listener>,
     listen_tried: Instant,
     was_connected: bool,
-    color: PenColor,
     gesture: Gesture,
     changed_at: Option<Instant>,
 }
@@ -77,7 +76,6 @@ impl BoardView {
             listener: start_listening(),
             listen_tried: Instant::now(),
             was_connected: false,
-            color: PenColor::White,
             gesture: Gesture::Idle,
             changed_at: None,
         }
@@ -135,7 +133,7 @@ impl BoardView {
         };
         match tool {
             Tool::Back => return Action::Back,
-            Tool::Color(color) => self.color = color,
+            Tool::Color(color) => self.session.pick_pen(color),
             Tool::Undo => {
                 self.session.undo();
                 self.changed_at = Some(Instant::now());
@@ -162,7 +160,7 @@ impl BoardView {
             }
             self.gesture = match end {
                 PenEnd::Tip => {
-                    let applied = self.session.begin_stroke(self.color, self.view().to_board(pos), pressure);
+                    let applied = self.session.begin_stroke(self.view().to_board(pos), pressure);
                     self.paint(&applied, canvas);
                     Gesture::Pen
                 }
@@ -255,7 +253,8 @@ impl BoardView {
                     let center = rect.center();
                     let radius = rect.w * 0.32;
                     canvas.fill_circle(center, radius, Gray(color.on_paper()));
-                    if color == self.color {
+                    ctx.text.draw_label(canvas, Face::SansBold, SMALL_FONT_PX, rect, color.initial(), Gray::WHITE, Align::Center);
+                    if color == self.session.pen() {
                         canvas.stroke_circle(center, radius + SWATCH_RING * 2.0, Gray::BLACK, SWATCH_RING);
                     }
                 }
@@ -296,8 +295,9 @@ pub fn clear_open_flag() {
     let _ = std::fs::remove_file(open_flag());
 }
 
-/// Only over the USB cable (never Wi-Fi), so only the computer it's plugged
-/// into can see and write on the board; the emulator, only from itself.
+/// Never open to Wi-Fi: only the computer on the USB cable can see and write on
+/// the board, or one that may log in to the tablet (the agent hub tunnels here
+/// over SSH, which works with the cable out); the emulator, only from itself.
 fn listen_address() -> SocketAddr {
     const USB_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 11, 99, 1);
     let host = if cfg!(feature = "emulator") { Ipv4Addr::LOCALHOST } else { USB_ADDRESS };

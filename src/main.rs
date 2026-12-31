@@ -40,7 +40,7 @@ usage:
                                       its books, into the library (Marginalia stopped)
   marginalia --clip <url> [<dir>]     save a web article (text, photos, charts) as an
                                       epub in the Web articles folder, or in <dir>
-  marginalia --board [<tablet ip>]   share the board open on the tablet: write on both,
+  marginalia --board [<ip>[:<port>]]   share the board open on the tablet: write on both,
                                       paste pictures, record videos (default 10.11.99.1)
   marginalia --screenshot <scene> <out.png>
                                       render a scene headlessly (library, notebook,

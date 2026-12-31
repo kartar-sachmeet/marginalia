@@ -462,7 +462,8 @@ fn share_a_board(app: &mut App) -> anyhow::Result<()> {
     computer.connect(link, false);
     // The computer draws a parabola in green; the tablet writes a line with the pen.
     let parabola = |x: f32| Point::new(x, 1100.0 - ((x - 700.0) / 20.0).powi(2));
-    computer.begin_stroke(PenColor::Green, parabola(300.0), 0.5);
+    computer.pick_pen(PenColor::Green);
+    computer.begin_stroke(parabola(300.0), 0.5);
     for step in 1..=40 {
         computer.extend_stroke(parabola(300.0 + step as f32 * 20.0), 0.5);
     }

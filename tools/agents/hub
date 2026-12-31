@@ -28,7 +28,9 @@ hub hands the pictures to the agent straight away (`hc put`, then
 
     hub ls      list the agents hc can see, as a tree of parents and helpers
     hub once    one pass: collect replies, sync with the tablet, deliver feedback
-    hub run     keep doing that until stopped
+    hub run     keep doing that until stopped; also opens the board window here while
+                a board is open on the tablet
+    hub board   open the board window now
 
 Settings (environment variables):
     MARGINALIA_HUB_DIR   where the inbox lives (default ~/.local/share/marginalia-hub)
@@ -114,9 +116,23 @@ CABLE_CHECK_SECONDS = 10
 # something is in the outbox. `read` does the waiting, so an idle tablet starts
 # no processes, and it ends by itself when the connection closes.
 OUTBOX_READY = "outbox"
+# Also says when a board is opened there, with the time, which tells openings apart.
+BOARD_OPENED = "board"
+# Marginalia creates this while a board is open (board_view.rs).
+BOARD_FLAG = f"{TABLET_DATA_DIR}/board-open"
+# Where the tablet listens for the computer's board window (src/board/mod.rs).
+BOARD_PORT = 7484
+TUNNEL_WAIT_SECONDS = 10
+TUNNEL_CHECK_SECONDS = 0.1
+# What a window needs to open on the desktop. The hub starts with the computer,
+# before there is a desktop, so these are read when a window is opened.
+DESKTOP_VARIABLES = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY")
 WATCH_OUTBOX = f"""mkdir -p {TABLET_OUTBOX_DIR} && cd {TABLET_OUTBOX_DIR} && exec bash -c '
 shopt -s nullglob
+board=
 while :; do
+  if [ ! -e {BOARD_FLAG} ]; then board=
+  elif [ -z "$board" ]; then board=1; echo {BOARD_OPENED} $(stat -c %Y {BOARD_FLAG}); fi
   waiting=(*.json)
   [ ${{#waiting[@]}} -gt 0 ] && echo {OUTBOX_READY}
   read -r -t 0.2 _
@@ -834,6 +850,70 @@ def ssh_command(host):
     ]
 
 
+def desktop_environment():
+    environment = dict(os.environ)
+    result = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True)
+    for line in result.stdout.splitlines():
+        name, _, value = line.partition("=")
+        if name in DESKTOP_VARIABLES:
+            environment.setdefault(name, value)
+    return environment
+
+
+def free_local_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def show_board(host):
+    """Shows the tablet's board in a window until it closes. The tablet offers the
+    board only on its USB address; an SSH tunnel reaches that by any route.
+    True if the window closed while the tablet was still connected."""
+    port = free_local_port()
+    # A connection of its own: a forward on the shared one would outlive the window.
+    # ssh keeps the first value given for an option, so these go before the usual ones.
+    ssh, *options = ssh_command(host)
+    forward = f"127.0.0.1:{port}:{USB_TABLET_ADDRESS}:{BOARD_PORT}"
+    tunnel = subprocess.Popen([ssh, "-N", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-L", forward, *options], stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + TUNNEL_WAIT_SECONDS
+        while not cable_is_in(f"127.0.0.1:{port}"):
+            if tunnel.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"tablet {host}: could not reach the board")
+            time.sleep(TUNNEL_CHECK_SECONDS)
+        window = subprocess.run([str(MARGINALIA_BINARY), "--board", f"127.0.0.1:{port}"], env=desktop_environment(), stderr=subprocess.PIPE, text=True)
+        if window.returncode != 0:
+            raise RuntimeError(f"the board window failed: {window.stderr.strip()}")
+        return tunnel.poll() is None
+    finally:
+        tunnel.kill()
+        tunnel.wait()
+
+
+class BoardWindow:
+    """Opens the window when a board is opened on the tablet. One the owner closed
+    stays closed until the next board, even if the tablet reconnects meanwhile."""
+
+    def __init__(self):
+        self.shown = None
+        self.thread = None
+
+    def open(self, host, opening):
+        if opening == self.shown or (self.thread and self.thread.is_alive()):
+            return
+        self.thread = threading.Thread(target=self.run, args=(host, opening), name="board", daemon=True)
+        self.thread.start()
+
+    def run(self, host, opening):
+        log(f"tablet {host}: a board is open; opening its window")
+        try:
+            if show_board(host):
+                self.shown = opening
+        except (RuntimeError, OSError) as error:
+            log(str(error))
+
+
 last_tailscale_nudge = 0.0
 
 
@@ -941,6 +1021,7 @@ class TabletLink:
         self.events = queue.Queue()
         self.notes_arrived = threading.Event()
         self.last_host = None
+        self.board = BoardWindow()
 
     def start(self):
         threading.Thread(target=self.run, name="tablet", daemon=True).start()
@@ -985,6 +1066,9 @@ class TabletLink:
                     waiting.add(self.events.get())
                 if OUTBOX_READY in waiting:
                     self.pull(host)
+                for event in waiting:
+                    if event.startswith(BOARD_OPENED):
+                        self.board.open(host, event)
                 if self.PUSH in waiting:
                     self.push(host)
                 if self.CLOSED in waiting:
@@ -1617,7 +1701,17 @@ def command_run():
         link.notes_arrived.clear()
 
 
-COMMANDS = {"ls": command_ls, "once": command_once, "run": command_run}
+def command_board():
+    host = reachable_tablet()
+    if not host:
+        sys.exit("the tablet can't be reached; is it awake?")
+    try:
+        show_board(host)
+    except RuntimeError as error:
+        sys.exit(str(error))
+
+
+COMMANDS = {"board": command_board, "ls": command_ls, "once": command_once, "run": command_run}
 
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "run"

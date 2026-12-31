@@ -197,10 +197,11 @@ redrawn in true gray once the pen pauses. Every other update sends only the pixe
 
 ## Shared board (tablet ⇄ computer)
 
-Make a Board on the tablet (+ → Board). With `tools/marginalia-tablet watch` running on
-the computer (the same watcher tablet mode uses), the board window opens by itself whenever
-a board is open on the tablet, and closes a few seconds after you leave it (unless it is
-recording). Without the watcher, open it by hand:
+Make a Board on the tablet (+ → Board). With the agent hub running on the
+computer, the board window opens by itself whenever a board is opened on the tablet, over USB
+or Tailscale, and closes a few seconds after you leave it (unless it is recording). Without the
+hub, `tools/marginalia-tablet watch` does the same over USB. To open it by hand, or again after
+closing it:
 
     tools/marginalia-board
 
@@ -209,7 +210,8 @@ Everything either side writes appears on the other as it is drawn; the board is 
 the tablet like any notebook.
 
 On the tablet: the pen writes, the eraser end erases, a finger drag scrolls (on lift); the
-toolbar has back, six pen colors (grays on e-ink) and undo.
+toolbar has back, six pen colors (grays on e-ink, marked with their initials) and undo. The
+pen is shared: a color picked on either side is picked on both.
 
 On the computer:
 

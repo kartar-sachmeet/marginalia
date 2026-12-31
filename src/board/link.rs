@@ -18,6 +18,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(any(test, feature = "emulator"))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the tablet may take to say hello with its board.
+#[cfg(any(test, feature = "emulator"))]
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One live connection to the other side.
 pub struct Link {
@@ -155,7 +158,7 @@ impl Connector {
     pub fn start(address: SocketAddr) -> Self {
         let (hand_over, links) = mpsc::channel();
         std::thread::spawn(move || loop {
-            let link = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).and_then(Link::over);
+            let link = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).and_then(greeted).and_then(Link::over);
             match link {
                 Ok(link) => {
                     let alive = link.alive.clone();
@@ -176,6 +179,18 @@ impl Connector {
     pub fn connected(&self) -> Option<Link> {
         self.links.try_iter().last()
     }
+}
+
+/// Waits for the tablet's first words, which it sends on connecting. Through an
+/// SSH tunnel every connection is accepted, even with no board open behind it.
+#[cfg(any(test, feature = "emulator"))]
+fn greeted(stream: TcpStream) -> std::io::Result<TcpStream> {
+    stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
+    if stream.peek(&mut [0])? == 0 {
+        return Err(std::io::ErrorKind::ConnectionAborted.into());
+    }
+    stream.set_read_timeout(None)?;
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -202,10 +217,10 @@ mod tests {
         let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let (listener, port) = Listener::bound(local).unwrap();
         let connector = Connector::start(SocketAddr::new(local.ip(), port));
-        let computer = wait_for(|| connector.connected());
         let tablet = wait_for(|| listener.accepted());
-
         tablet.send(Change::Snapshot(Board { top: 300.0, ..Board::default() }));
+        let computer = wait_for(|| connector.connected());
+
         let point = StrokePoint { x: 1.0, y: 2.0, pressure: 0.5 };
         computer.send(Change::Begin { id: "d1".into(), color: PenColor::Green, width: 4.0, point });
 
@@ -216,5 +231,14 @@ mod tests {
 
         drop(computer);
         wait_for(|| (!tablet.is_alive()).then_some(()));
+    }
+
+    #[test]
+    fn a_tunnel_to_a_closed_board_is_no_connection() {
+        let tunnel = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let connector = Connector::start(tunnel.local_addr().unwrap());
+        drop(tunnel.accept().unwrap());
+        tunnel.accept().unwrap(); // it is trying again
+        assert!(connector.connected().is_none());
     }
 }
