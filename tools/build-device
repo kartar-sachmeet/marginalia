@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 # Cross-compiles Marginalia and marginalia-display for the reMarkable 2 with
 # reMarkable's official SDK. Output: target/rm2/{marginalia,marginalia-display}
+# tools/setup installs the SDK for your tablet.
 #
 #   RM_SDK_VERSION   SDK under .toolchain/rm2-<version> (default 3.29.1.0)
 set -euo pipefail
 
 readonly ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/tools/lib/settings.sh"
 readonly SDK_VERSION="${RM_SDK_VERSION:-3.29.1.0}"
 readonly SDK="$ROOT/.toolchain/rm2-$SDK_VERSION"
 readonly RUST_TARGET=armv7-unknown-linux-gnueabihf
 readonly OUT="$ROOT/target/rm2"
 
 if [[ ! -d "$SDK" ]]; then
-  echo "SDK not found at $SDK. Download the rM2 toolchain for your firmware from" >&2
+  echo "SDK not found at $SDK. Run tools/setup, or download the rM2 toolchain for your firmware from" >&2
   echo "https://developer.remarkable.com/links and install it with: sh <sdk>.sh -y -d $SDK" >&2
   exit 1
 fi

@@ -1,0 +1,7 @@
+{
+  "provider": "anthropic",
+  "anthropic":  { "api_key": "" },
+  "gemini":     { "api_key": "" },
+  "openai":     { "api_key": "" },
+  "openrouter": { "api_key": "" }
+}

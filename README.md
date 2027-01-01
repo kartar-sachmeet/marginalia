@@ -1,6 +1,64 @@
 # Marginalia
 
-A pen-first launcher for the reMarkable 2, written in Rust. It looks and behaves like the
+A pen-first launcher for the reMarkable 2, written in Rust: notebooks, books and PDFs you can
+write on, and AI you ask by circling something on the page.
+
+| Read | Ask | Keep |
+|---|---|---|
+| ![A book page](docs/images/reader.png) | ![Circling a problem to ask AI](docs/images/ask-ai.png) | ![The library](docs/images/library.png) |
+
+## Quick start
+
+**Try it in a window first** (needs [Rust](https://rustup.rs); nothing touches a tablet):
+
+```sh
+git clone https://github.com/kartar-sachmeet/marginalia && cd marginalia
+cargo run --release
+```
+
+**Put it on your tablet.** You need a reMarkable 2 on firmware 3.29 (3.29.1 is the one it is used on),
+its USB cable, and a Linux computer with Rust, CMake, a C compiler and a few GB free:
+
+```sh
+tools/setup            # checks each step, asks before it downloads or changes anything
+tools/setup --check    # only says what is ready and what is missing
+```
+
+Setup connects to the tablet, gets reMarkable's SDK for its firmware, builds, installs and starts
+Marginalia. The stock interface is stopped while it runs and comes back when you leave (swipe down
+with three fingers, **Exit to reMarkable**). Your stock notebooks are only read, never changed.
+A reboot also brings the stock interface back; start again with `tools/marginalia-device start`.
+
+This is a personal project, not made or supported by reMarkable. Installing software over SSH is at
+your own risk, so back up what matters first.
+
+## Make it yours
+
+Setup writes two files, and every tool reads them:
+
+| To change | Edit |
+|---|---|
+| The tablet's address, Tailscale name, time zone | `~/.config/marginalia/computer.conf` ([all settings](tools/computer.conf.example)) |
+| Lock screen pictures: a folder of your own | `LOCK_SCREEN_ART` in `computer.conf`, then deploy |
+| How tablet mode maps to your screen | `RM_ORIENTATION`, `RM_MODE`, `RM_MONITOR` in `computer.conf` |
+| Where new coding agents start | `AGENT_FOLDERS` in `computer.conf` |
+| AI service and keys | `~/.config/marginalia/config.json`, then `tools/marginalia-device push-config` ([AI setup](#ai-setup)) |
+| Reading themes | `THEMES` in `src/ui/reader_settings.rs` |
+| The welcome tour's pages | `PAGES` in `src/ui/welcome_tour.rs` |
+
+What works depends on what you set up; everything else stays out of the way:
+
+| You have | You get |
+|---|---|
+| Just the tablet | Notebooks, books, PDFs, search, themes, files from a browser |
+| \+ an AI key | Ask AI, AI notes |
+| \+ a computer running `tools/agents/install-service` (needs [uv](https://docs.astral.sh/uv/)) | The shared board window, and AI on your own Claude, ChatGPT or Google plan |
+| \+ `hc`, herdr's terminal tool, on that computer | Coding agents' replies on the tablet, and answering them by hand |
+| \+ Tailscale (`tools/marginalia-tailscale install`) | All of that over any Wi-Fi, without the cable |
+
+## What it does
+
+It looks and behaves like the
 stock launcher (firmware 3.x layout: a "Marginalia" title bar with the menu behind ☰, an
 Ebooks chip beside the folder chips, and notebooks straight below as covers), and adds:
 
@@ -52,6 +110,9 @@ Ebooks chip beside the folder chips, and notebooks straight below as covers), an
   erasable) and works the answer out on a scrollable sheet in the panel: steps, diagrams and
   graphs, one answer under the other, so follow-ups build on it. Drag the sheet with a finger,
   or use its floating buttons (up, down, taller/shorter, clear); write on it with the pen too.
+- **Welcome tour.** The first start shows five short pages on writing, reading, asking AI, working with a
+  computer and getting around, with a box to try the pen in. "Show the tour" in the quick menu
+  (swipe down with three fingers) brings it back.
 - **Recent.** The home screen's first row of cards is the four documents you last read or edited, from
   any folder, books included. Things that only arrived don't show there until you open them.
 - **Search.** The magnifying glass in the library's top bar finds folders and documents by name,
@@ -74,6 +135,7 @@ Ebooks chip beside the folder chips, and notebooks straight below as covers), an
   paintings and Raja Ravi Varma to Adiyogi)
   with its title, artist and date, and puts the tablet to sleep three seconds later. Press it
   again to wake. The art is public domain or freely licensed, from Wikimedia Commons;
+  for your own pictures, set `LOCK_SCREEN_ART` (see [Make it yours](#make-it-yours)).
   `tools/fetch-lockscreen-art` downloads anything added to `assets/lockscreen/art.json`, checks
   its licence, and makes the grayscale copy. Deploying copies the art only when it changed.
 - **Quick page turns.** Book pages are copied to the screen without resampling and shown
@@ -124,7 +186,7 @@ Check the UI without a window:
 
 ```sh
 cargo run --release -- --screenshot reader-settings /tmp/shot.png
-# scenes: library library-recents search search-results notebook lasso ai-panel ai-note reader reader-settings contents reader-notes reader-magnifier
+# scenes: tour tour:<1-5> library library-recents search search-results notebook lasso ai-panel ai-note reader reader-settings contents reader-notes reader-magnifier
 #         settings settings-password new-agent tablet tablet-connected pdf pdf-magnifier pdf-zoom pdf-pinching library-pdf, or pdf:<file.pdf>[:<page>] to open any PDF at a page
 ```
 
@@ -137,7 +199,7 @@ computer has to be on, with that tool signed in. `"provider"` also takes `claude
 `codex-plan` and `antigravity-plan`, each with an optional `"model"`.
 
 Or use an API key, which works without the computer. Put a key for any of the services in `~/.config/marginalia/config.json` (a template with empty keys
-is there already; empty keys count as "not set up"), then copy it to the tablet with
+is there after `tools/setup`; empty keys count as "not set up"), then copy it to the tablet with
 `tools/marginalia-device push-config`. `"model"` is optional:
 
 ```json
@@ -204,8 +266,9 @@ tools/marginalia-device stop          # back to the stock interface
 tools/marginalia-device log
 ```
 
-The build expects the reMarkable SDK for 3.29.1.0 in `.toolchain/rm2-3.29.1.0`
-(`RM_SDK_VERSION` picks another). Ink is drawn in the panel's Pen mode, dithered for speed, and
+`tools/setup` does all of this the first time. The tools find the tablet over USB or Tailscale by
+themselves. The build expects the reMarkable SDK in `.toolchain/rm2-<version>` (3.29.1.0 unless
+`RM_SDK_VERSION` says otherwise). Ink is drawn in the panel's Pen mode, dithered for speed, and
 redrawn in true gray once the pen pauses. Every other update sends only the pixels that changed.
 
 ## Shared board (tablet ⇄ computer)
@@ -327,7 +390,7 @@ src/ai         provider choice, HTTP client + per-service wire formats, ask + ca
 src/ui         library, notebook (also PDFs), reader, AI panel, tablet mode, app shell
 src/platform   emulator (desktop) and device (evdev input, touch gestures, display link)
 device/        marginalia-display (Qt e-ink front end) and the on-tablet run script
-tools/         build-device, marginalia-device, marginalia-tablet (+ remouse-pen), marginalia-send
+tools/         setup, build-device, marginalia-device, marginalia-tablet (+ remouse-pen), marginalia-send
 ```
 
 Fonts: Noto Sans/Serif and Liberation Serif (SIL Open Font License), bundled in the binary.

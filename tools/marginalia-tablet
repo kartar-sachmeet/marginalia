@@ -11,7 +11,7 @@
 #                             Also opens the board window (marginalia --board) whenever
 #                             a Board is open on the tablet; it closes when you leave it.
 #
-# Settings (environment variables):
+# Settings (environment variables, or ~/.config/marginalia/computer.conf):
 #   RM_HOST         tablet address              (default 10.11.99.1, the USB link)
 #   RM_USER         SSH user                    (default root)
 #   RM_KEY          SSH private key for remouse (default: the key ssh itself logs in with)
@@ -23,6 +23,7 @@
 #   REMOUSE_ARGS    extra remouse flags, e.g. "--threshold 400"
 set -euo pipefail
 
+source "$(dirname "$(readlink -f "$0")")/lib/settings.sh"
 readonly RM_HOST="${RM_HOST:-10.11.99.1}"
 readonly RM_USER="${RM_USER:-root}"
 readonly RM_ORIENTATION="${RM_ORIENTATION:-right}"

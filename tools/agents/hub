@@ -5,8 +5,8 @@
 # ///
 """marginalia agent hub: collects coding agents' replies for the tablet.
 
-Runs on zenbox. One `hc ls` lists every terminal on every machine hc knows
-(this one and the Mac, over Tailscale SSH), with each agent's status, turn
+Runs on your computer. One `hc ls` lists every terminal on every machine hc knows
+(this one, and others over SSH), with each agent's status, turn
 and parent. When an agent finishes a turn, the hub reads its new replies with
 replies.py (piped to the agent's machine through `hc exec`, so nothing is
 installed there) and stores them in the inbox folder, laid out exactly as the
@@ -32,11 +32,16 @@ hub hands the pictures to the agent straight away (`hc put`, then
                 a board is open on the tablet
     hub board   open the board window now
 
-Settings (environment variables):
+Without hc (herdr's terminal tool) there are no agents to follow, but the board
+window and AI answers on your own plan still work.
+
+Settings (environment variables, or ~/.config/marginalia/computer.conf):
     MARGINALIA_HUB_DIR   where the inbox lives (default ~/.local/share/marginalia-hub)
     RM_HOSTS             the tablet's addresses (host or host:port), tried in order
                          (default "10.11.99.1 marginalia-tablet:2222": the USB link,
                          then its Tailscale name)
+    AGENT_FOLDERS        where new agents can start, inside your home folder, separated by
+                         commas (default "Documents/Misc, Documents/Projects")
     MARGINALIA_BINARY    marginalia built for this computer (default target/release/marginalia)
 """
 
@@ -57,6 +62,17 @@ import sys
 import threading
 import time
 import uuid
+
+SETTINGS_FILE = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.home() / ".config") / "marginalia/computer.conf"
+
+
+def settings_in(text):
+    """The NAME=value lines of the settings file the other tools read too (tools/lib/settings.sh)."""
+    lines = (line.strip().partition("=") for line in text.splitlines() if not line.strip().startswith("#"))
+    return {name: value.strip() for name, _, value in lines if value.strip()}
+
+
+SETTINGS = {**(settings_in(SETTINGS_FILE.read_text()) if SETTINGS_FILE.exists() else {}), **os.environ}
 
 HUB_DIR = pathlib.Path(os.environ.get("MARGINALIA_HUB_DIR", pathlib.Path.home() / ".local/share/marginalia-hub"))
 INBOX_DIR = HUB_DIR / "inbox"
@@ -81,7 +97,7 @@ MARGINALIA_BINARY = pathlib.Path(os.environ.get("MARGINALIA_BINARY", REPOSITORY 
 # Through Tailscale the tablet's SSH listens on 2222 (tools/marginalia-tailscale).
 # The tablet's own address on the USB cable's network.
 USB_TABLET_ADDRESS = "10.11.99.1"
-TABLET_HOSTS = os.environ.get("RM_HOSTS", f"{USB_TABLET_ADDRESS} marginalia-tablet:2222").split()
+TABLET_HOSTS = SETTINGS.get("RM_HOSTS", f"{USB_TABLET_ADDRESS} marginalia-tablet:2222").split()
 TABLET_USER = "root"
 TABLET_DATA_DIR = "/home/root/.local/share/marginalia"
 TABLET_INBOX_DIR = f"{TABLET_DATA_DIR}/agents"
@@ -213,8 +229,8 @@ LAUNCH_COMMANDS = {
     "antigravity": ["agy", "--dangerously-skip-permissions"],
     "grok": ["grok", "--always-approve"],
 }
-# Where new agents start, inside the machine's ~/Documents; made if missing.
-NEW_WORK_FOLDERS = ("Misc", "Projects")
+# Where new agents start, inside the machine's home folder; made if missing.
+NEW_WORK_FOLDERS = [folder.strip() for folder in SETTINGS.get("AGENT_FOLDERS", "Documents/Misc, Documents/Projects").split(",") if folder.strip()]
 # Offered where a machine has no space yet; starting there makes one.
 NEW_SPACE = {"id": "", "name": "New space"}
 TASKS_DIR = HUB_DIR / "tasks"
@@ -275,7 +291,12 @@ def log(message):
 # --- hc --------------------------------------------------------------------------
 
 
+HAS_HC = shutil.which("hc") is not None
+
+
 def hc(*arguments, stdin=None):
+    if not HAS_HC:
+        raise RuntimeError("hc isn't installed, so there are no agents to reach")
     result = subprocess.run(
         ["hc", *arguments], input=stdin, capture_output=True, text=True, timeout=HC_TIMEOUT_SECONDS
     )
@@ -290,7 +311,7 @@ def hc_json(command, *arguments):
 
 
 def split_address(address):
-    """`mid-dev-singh/t15` -> ("mid-dev-singh", "t15"); a bare `t4` is on this machine."""
+    """`laptop/t15` -> ("laptop", "t15"); a bare `t4` is on this machine."""
     machine, _, terminal = address.rpartition("/")
     return machine or LOCAL_MACHINE, terminal
 
@@ -1515,7 +1536,7 @@ def collect_launch_options(state):
             try:
                 programs, home = survey_machine(name)
                 entry["agents"] = [agent for agent, command in LAUNCH_COMMANDS.items() if command[0] in programs]
-                entry["folders"] = [{"path": f"{home}/Documents/{folder}", "name": f"Documents/{folder}"} for folder in NEW_WORK_FOLDERS]
+                entry["folders"] = [{"path": f"{home}/{folder}", "name": folder} for folder in NEW_WORK_FOLDERS]
             except (RuntimeError, subprocess.SubprocessError, ValueError) as error:
                 log(f"could not list what {name} has: {error}")
                 entry["reachable"] = False
@@ -1630,15 +1651,20 @@ def inbox_version():
 
 
 def run_pass(state):
+    changes = follow_agents(state) if HAS_HC else []
+    changes += deliver_feedback(state)
+    changes += advance_launches(state)
+    save_state(state)
+    return changes
+
+
+def follow_agents(state):
     changes = collect(state)
     changes += collect_prompts(state)[1]
     try:
         changes += collect_launch_options(state)
     except (RuntimeError, subprocess.SubprocessError, ValueError) as error:
         log(f"could not list where agents can start: {error}")
-    changes += deliver_feedback(state)
-    changes += advance_launches(state)
-    save_state(state)
     return changes
 
 
@@ -1683,6 +1709,8 @@ def command_once():
 def command_run():
     state = load_state()
     log(f"collecting into {INBOX_DIR}")
+    if not HAS_HC:
+        log("hc isn't installed: no agents to follow, only the board window and AI answers")
     link = TabletLink(state)
     link.start()
     inbox_seen = None

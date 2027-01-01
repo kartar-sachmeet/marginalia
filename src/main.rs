@@ -42,6 +42,9 @@ usage:
                                       epub in the Web articles folder, or in <dir>
   marginalia --board [<ip>[:<port>]]   share the board open on the tablet: write on both,
                                       paste pictures, record videos (default 10.11.99.1)
+  marginalia --lock-screen-art <from> <to>
+                                      make a folder of pictures ready for the lock screen
+                                      (tools/marginalia-device does this for LOCK_SCREEN_ART)
   marginalia --screenshot <scene> <out.png>
                                       render a scene headlessly (library, notebook,
                                       lasso, reader, reader-settings, contents, reader-notes,
@@ -66,6 +69,11 @@ fn main() -> anyhow::Result<()> {
         ["--import-notes", dir] => import_notes(&PathBuf::from(dir)),
         ["--screenshot", scene, out] => screenshots::render(scene, &PathBuf::from(out)),
         ["--feedback-pages", pdf, notes, out_dir] => feedback::run(&PathBuf::from(pdf), &PathBuf::from(notes), &PathBuf::from(out_dir)),
+        ["--lock-screen-art", from, to] => {
+            let count = ui::lock_screen::prepare_art(&PathBuf::from(from), &PathBuf::from(to))?;
+            println!("prepared {count} pictures");
+            Ok(())
+        }
         ["--board"] => run_board(None),
         ["--board", host] => run_board(Some(host)),
         ["--board-screenshot", out] => board_screenshot(&PathBuf::from(out)),

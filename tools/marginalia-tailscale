@@ -19,6 +19,7 @@
 # (default: the newest stable release), TAILSCALE_HOSTNAME (default marginalia-tablet).
 set -euo pipefail
 
+source "$(cd "$(dirname "$0")" && pwd)/lib/settings.sh"
 RM_HOST="${RM_HOST:-10.11.99.1}"
 TABLET_HOSTNAME="${TAILSCALE_HOSTNAME:-marginalia-tablet}"
 PACKAGES_URL="https://pkgs.tailscale.com/stable"

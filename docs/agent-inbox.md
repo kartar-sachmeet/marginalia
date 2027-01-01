@@ -5,7 +5,7 @@ Decided with the owner on 2026-12-15. This is the spec for the first version.
 ## What it does
 
 An **Agents** folder in the Marginalia library holds one folder per coding
-agent running in herdr on either PC (zenbox and the Mac, mid-dev-singh). Each
+agent running in herdr on either PC (the main computer and a laptop). Each
 finished reply from an agent becomes a page you can read, write on with the
 pen, and send back. The agent continues from your handwritten feedback.
 
@@ -21,14 +21,14 @@ pen, and send back. The agent continues from your handwritten feedback.
 | Feedback format | Pages with ink, plus an optional blank **Note** page at the end, sent as images with a short prompt. Unmarked pages are skipped. |
 | Feedback routing | To the agent that wrote the reply. For a helper, its parent also gets a one-line note that the owner gave the helper feedback. |
 | Busy agent | Feedback is queued and delivered when the agent's turn ends. The tablet shows "queued" until then. |
-| Offline | Feedback waits on the tablet as "not sent yet" and goes out the next time it reaches zenbox. |
+| Offline | Feedback waits on the tablet as "not sent yet" and goes out the next time it reaches the main computer. |
 | Questions | Open `herdr-world ask` questions show at the top of the agent's folder: options as big buttons, free-form answers handwritten and sent as an image. Tool-permission prompts stay on the PC. |
-| New tasks | v1 includes a **New task** page: write the task by hand, pick zenbox or the Mac, a space, a folder and the agent (Claude, Codex, Antigravity, Grok). Built as the **New agent** page: the hub writes `agents/launch.json` (machines, the agents installed on each, the Herdr app's spaces from `herdr-app ls`, and `Documents/Misc` and `Documents/Projects` to keep new work in: owner, 2026-12-31) every 5 minutes; Start puts a `launch` item in the outbox; agents start without permission prompts (owner, 2026-12-17: `claude`/`agy --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`, `grok --always-approve`); the hub runs `hc run --bg --keep --no-parent --outlive-parent --label marginalia=task` there, with `herdr.space` and `herdr.tab` labels that make it a tab in the chosen space, and types the task (a picture of the handwriting) once the agent is idle. A start that fails is kept as `.undeliverable` and never retried, so one tap never starts two agents. |
+| New tasks | v1 includes a **New task** page: write the task by hand, pick the main computer or the laptop, a space, a folder and the agent (Claude, Codex, Antigravity, Grok). Built as the **New agent** page: the hub writes `agents/launch.json` (machines, the agents installed on each, the Herdr app's spaces from `herdr-app ls`, and `Documents/Misc` and `Documents/Projects` to keep new work in: owner, 2026-12-31) every 5 minutes; Start puts a `launch` item in the outbox; agents start without permission prompts (owner, 2026-12-17: `claude`/`agy --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`, `grok --always-approve`); the hub runs `hc run --bg --keep --no-parent --outlive-parent --label marginalia=task` there, with `herdr.space` and `herdr.tab` labels that make it a tab in the chosen space, and types the task (a picture of the handwriting) once the agent is idle. A start that fails is kept as `.undeliverable` and never retried, so one tap never starts two agents. |
 | Agents at work | The card of an agent that is working says **Running** with three moving dots (owner, 2026-12-31), from `status` in its `agent.json`. Each step repaints one card's dots only, so e-ink doesn't flicker. |
 | Ending agents | Holding a working agent's card offers **End agent**: an `end` item in the outbox names the agent's key; the hub checks the terminal still is that agent, runs `hc kill` and moves it to Archive. Retried until it works, e.g. while its machine is offline. Deleting an archived reply removes the tablet's copy; the hub keeps its own. |
 | Alerts | Unread badge on the Agents folder and each agent folder, and a dot next to the clock in the status bar. No waking from sleep. |
 | Ended agents | Marked "ended", moved to Archive after 7 days. Nothing is deleted automatically. |
-| Network | zenbox is the hub. The tablet talks only to zenbox, over USB or Wi-Fi. zenbox reaches the Mac with hc over Tailscale SSH. Later (owner's request, 2026-12-15): a small Tailscale client on the tablet, if it doesn't slow it down, so it syncs from any Wi-Fi. |
+| Network | The main computer is the hub. The tablet talks only to it, over USB or Wi-Fi. It reaches the laptop with hc over Tailscale SSH. Later (owner's request, 2026-12-15): a small Tailscale client on the tablet, if it doesn't slow it down, so it syncs from any Wi-Fi. |
 
 ## Layout
 
@@ -79,14 +79,14 @@ pen, and send back. The agent continues from your handwritten feedback.
 ## Original architecture sketch
 
 ```
-reMarkable (Marginalia)  <-- USB / Wi-Fi -->  zenbox: agent hub (daemon)
+reMarkable (Marginalia)  <-- USB / Wi-Fi -->  computer: agent hub (daemon)
    Agents folder                                 |-- hc events / hc ls (local)
    reply pages + ink                             |-- hc on mid-dev-singh (Tailscale SSH)
    outbox (queued feedback)                      |-- per-agent reply adapters
                                                  '-- herdr-world ask (questions)
 ```
 
-- **Hub (zenbox, user systemd service).** Follows `hc events` on both machines.
+- **Hub (main computer, user systemd service).** Follows `hc events` on both machines.
   When an agent's turn ends, it reads the reply through that tool's adapter,
   renders it to fixed page images (same renderer as the tablet, so layout
   matches), and pushes it to the tablet. It pulls the tablet's outbox, copies

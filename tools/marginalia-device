@@ -12,27 +12,32 @@
 #                                   for what is new
 #   marginalia-device push-config   copy ~/.config/marginalia/config.json (AI keys) to the tablet
 #
-#   RM_HOST  tablet address (default 10.11.99.1, the USB cable)
-#   RM_PORT  its SSH port (default 22; over Tailscale: RM_HOST=marginalia-tablet RM_PORT=2222)
-#   RM_TZ    time zone for the clock, e.g. Asia/Kolkata (default: this computer's)
+# It finds the tablet by itself, over USB or Tailscale. Settings (tools/computer.conf.example):
+#   RM_HOSTS         the tablet's addresses, tried in order; RM_HOST and RM_PORT force one
+#   RM_TZ            time zone for the clock, e.g. Asia/Kolkata (default: this computer's)
+#   LOCK_SCREEN_ART  a folder of your own pictures for the lock screen
 set -euo pipefail
 
 readonly ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-readonly RM_HOST="${RM_HOST:-10.11.99.1}"
+source "$ROOT/tools/lib/settings.sh"
 readonly INSTALL_DIR=/home/root/marginalia
 readonly BUILD_DIR="$ROOT/target/rm2"
-readonly RM_PORT="${RM_PORT:-22}"
-# -o Port works for both ssh and scp (whose -p/-P flags differ).
-readonly SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o "Port=$RM_PORT")
 readonly FILES=(marginalia marginalia-display run-on-tablet.sh)
 # The same file the emulator reads; it holds API keys, so it stays private on both ends.
 readonly LOCAL_CONFIG="$HOME/.config/marginalia/config.json"
 readonly TABLET_CONFIG_DIR=/home/root/.config/marginalia
 readonly TIME_ZONE_FILE=timezone
 # The lock screen's artworks (tools/fetch-lockscreen-art); copied only when they change.
-readonly ART_DIR="$ROOT/assets/lockscreen"
+ART_DIR="$ROOT/assets/lockscreen"
+readonly OWN_ART_DIR="$BUILD_DIR/lockscreen"
 readonly TABLET_ART_DIR=lockscreen
 readonly ART_STAMP=.stamp
+
+# -o Port works for both ssh and scp (whose -p/-P flags differ).
+connect() {
+  need_tablet
+  readonly SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o "Port=$RM_PORT")
+}
 
 tablet() { ssh "${SSH_OPTS[@]}" "root@$RM_HOST" "$@"; }
 
@@ -61,8 +66,18 @@ art_stamp() {
   (cd "$ART_DIR" && find . -type f ! -name "$ART_STAMP" -print0 | sort -z | xargs -0 sha1sum | sha1sum | cut -d' ' -f1)
 }
 
+# Your own pictures, made ready for the panel: grey, no bigger than it, and titled.
+prepare_own_art() {
+  echo "preparing your lock screen pictures from $LOCK_SCREEN_ART"
+  cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
+  rm -rf "$OWN_ART_DIR"
+  "$ROOT/target/release/marginalia" --lock-screen-art "$LOCK_SCREEN_ART" "$OWN_ART_DIR"
+  ART_DIR="$OWN_ART_DIR"
+}
+
 push_lock_screen_art() {
   local stamp
+  [[ -z "${LOCK_SCREEN_ART:-}" ]] || prepare_own_art
   stamp="$(art_stamp)"
   if [ "$(tablet "cat $INSTALL_DIR/$TABLET_ART_DIR/$ART_STAMP 2>/dev/null" || true)" = "$stamp" ]; then
     return
@@ -142,6 +157,9 @@ cmd_push_config() {
   echo "copied AI settings to the tablet; Marginalia reads them when it next starts"
 }
 
+case "${1:-}" in
+  deploy | start | stop | log | import-notes | push-config) connect ;;
+esac
 case "${1:-}" in
   deploy) cmd_deploy ;;
   start) cmd_start "${2:-0}" "${3:-}" ;;

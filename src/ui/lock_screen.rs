@@ -12,7 +12,8 @@ use crate::geometry::{Point, Rect};
 use crate::gfx::image::{self, GrayImage};
 use crate::gfx::text::Align;
 use crate::gfx::{Canvas, Face, Gray, TextRenderer};
-use serde::Deserialize;
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,11 +38,13 @@ const FALLBACK_LINE: &str = "Asleep. Press the power button to wake.";
 const ATTRIBUTION_LICENCE_PREFIX: &str = "CC BY";
 
 /// One artwork and the label printed under it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Artwork {
     pub file: String,
     pub title: String,
+    #[serde(default)]
     pub artist: String,
+    #[serde(default)]
     pub date: String,
     /// Who photographed a sculpture or wall; paintings are reproduced without one.
     #[serde(default)]
@@ -51,6 +54,11 @@ pub struct Artwork {
 }
 
 impl Artwork {
+    /// "Raja Ravi Varma, 1890"; your own pictures may have neither.
+    fn byline(&self) -> String {
+        [self.artist.as_str(), self.date.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ")
+    }
+
     /// "Photo: Yann · CC BY-SA 4.0"; empty for public-domain reproductions.
     fn credit(&self) -> String {
         let licence = self.licence.as_deref().filter(|licence| licence.starts_with(ATTRIBUTION_LICENCE_PREFIX));
@@ -127,6 +135,29 @@ impl LockScreen {
     }
 }
 
+/// Makes the pictures in `from` ready for the tablet's lock screen in `to`: gray,
+/// no bigger than the art box (a phone's photo takes the tablet seconds to read),
+/// and titled after their files. A folder with its own `art.json` keeps its labels.
+pub fn prepare_art(from: &Path, to: &Path) -> anyhow::Result<usize> {
+    let labels = LockScreen::load(from).art;
+    let mut files: Vec<PathBuf> = std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))?.flatten().map(|entry| entry.path()).filter(|path| path.is_file()).collect();
+    files.sort();
+    std::fs::create_dir_all(to)?;
+    let mut art = Vec::new();
+    for path in files {
+        let Some(picture) = std::fs::read(&path).ok().and_then(|bytes| image::decode(&bytes)) else { continue };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let label = labels.iter().find(|label| label.file == name).cloned();
+        let title = path.file_stem().unwrap_or_default().to_string_lossy().replace(['_', '-'], " ");
+        let file = format!("{:03}.png", art.len() + 1);
+        fit_to_art_box(&picture).save_png(&to.join(&file))?;
+        art.push(Artwork { file, ..label.unwrap_or(Artwork { title, ..Artwork::default() }) });
+    }
+    anyhow::ensure!(!art.is_empty(), "no JPEG or PNG pictures in {}", from.display());
+    std::fs::write(to.join(MANIFEST), serde_json::to_vec_pretty(&art)?)?;
+    Ok(art.len())
+}
+
 /// Good enough randomness for choosing a picture: the clock's nanoseconds.
 fn random_below(count: usize) -> usize {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.subsec_nanos()).unwrap_or_default();
@@ -164,7 +195,7 @@ impl Label {
     fn new(text: &mut TextRenderer, artwork: &Artwork) -> Self {
         let mut title = text.wrap(Face::SerifItalic, TITLE_PX, &artwork.title, art_box().w);
         title.truncate(TITLE_MAX_LINES);
-        Self { title, byline: format!("{}, {}", artwork.artist, artwork.date), credit: artwork.credit() }
+        Self { title, byline: artwork.byline(), credit: artwork.credit() }
     }
 
     fn height(&self) -> f32 {
@@ -231,6 +262,23 @@ mod tests {
             assert!(dir.join(&artwork.file).is_file(), "{} is missing", artwork.file);
             assert!(artwork.licence.is_some(), "{} has no licence recorded", artwork.file);
         }
+    }
+
+    #[test]
+    fn your_own_pictures_become_titled_art_that_fits() {
+        let folder = std::env::temp_dir().join(format!("marginalia-own-art-{}", std::process::id()));
+        let (from, to) = (folder.join("from"), folder.join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        let photo = GrayImage { width: 3000, height: 1000, pixels: vec![128; 3000 * 1000] };
+        photo.save_png(&from.join("Summer_at_the-lake.png")).unwrap();
+        std::fs::write(from.join("notes.txt"), "not a picture").unwrap();
+        assert_eq!(prepare_art(&from, &to).unwrap(), 1);
+        let screen = LockScreen::load(&to);
+        assert_eq!((screen.art[0].title.as_str(), screen.art[0].byline().as_str()), ("Summer at the lake", ""));
+        assert_eq!(load_picture(&to.join(&screen.art[0].file)).unwrap().width as f32, art_box().w);
+        std::fs::remove_file(from.join("Summer_at_the-lake.png")).unwrap();
+        assert!(prepare_art(&from, &to).is_err(), "an empty folder is a mistake worth hearing about");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

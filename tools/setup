@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Sets Marginalia up on your reMarkable 2, step by step. Safe to run again: it
+# skips what is done already, and asks before downloading or changing anything.
+#
+#   tools/setup           check everything, fix what's missing, install and start
+#   tools/setup --check   only say what is ready and what is missing
+set -euo pipefail
+
+readonly ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=tools/lib/settings.sh
+source "$ROOT/tools/lib/settings.sh"
+
+readonly CONFIG_DIR="$(dirname "$SETTINGS_FILE")"
+readonly AI_CONFIG="$HOME/.config/marginalia/config.json"
+readonly RUST_TARGET=armv7-unknown-linux-gnueabihf
+# The first firmware with the e-ink plugin Marginalia draws through, as far as it was tried.
+readonly OLDEST_TRIED_FIRMWARE=3.29
+readonly SDK_PAGE=https://developer.remarkable.com/links
+readonly SDK_HOST=https://storage.googleapis.com/remarkable-codex-toolchain
+
+check_only=no
+missing=0
+
+step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+ok() { printf '  ok       %s\n' "$*"; }
+lacking() { printf '  missing  %s\n' "$*"; missing=$((missing + 1)); }
+note() { printf '           %s\n' "$*"; }
+confirm() {
+  [[ "$check_only" == no ]] || return 1
+  local answer
+  read -r -p "           $1 [y/N] " answer
+  [[ "$answer" == [yY]* ]]
+}
+stop_if_missing() {
+  [[ "$missing" == 0 || "$check_only" == yes ]] && return 0
+  printf '\nFix what is missing above, then run tools/setup again.\n'
+  exit 1
+}
+tablet() { ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o "Port=$RM_PORT" "root@$RM_HOST" "$@"; }
+
+check_program() {
+  if command -v "$1" >/dev/null; then ok "$1"; else lacking "$1: $2"; fi
+}
+
+check_computer() {
+  step "This computer"
+  if [[ "$(uname -s)" != Linux ]]; then
+    lacking "Linux: reMarkable's SDK only runs there. Here you can still try the app in a window: cargo run --release"
+  fi
+  check_program cargo "install Rust from https://rustup.rs"
+  check_program cc "install your system's C compiler (build-essential, base-devel, ...)"
+  check_program cmake "install cmake with your package manager"
+  check_program ssh "install OpenSSH"
+  check_program curl "install curl"
+  if ! command -v rustup >/dev/null; then
+    note "No rustup here; make sure your Rust can build for $RUST_TARGET."
+  elif rustup target list --installed | grep -qx "$RUST_TARGET"; then
+    ok "Rust for the tablet ($RUST_TARGET)"
+  elif confirm "Add Rust's support for the tablet's processor?"; then
+    rustup target add "$RUST_TARGET"
+  else
+    lacking "Rust for the tablet: rustup target add $RUST_TARGET"
+  fi
+}
+
+connect_tablet() {
+  step "Your tablet"
+  if ! find_tablet; then
+    note "Plug in the USB cable and wake the tablet. Its password is under Settings > Help >"
+    note "Copyrights and licenses, at the end of the page. SSH will ask for it once."
+    if confirm "Let this computer log in to the tablet with its SSH key?"; then
+      if ! compgen -G "$HOME/.ssh/id_*.pub" >/dev/null; then
+        note "You have no SSH key yet; making one."
+        ssh-keygen -t ed25519
+      fi
+      ssh-copy-id "root@$USB_TABLET_HOST" || true
+    fi
+    if ! find_tablet; then
+      lacking "a tablet that answers at ${RM_HOSTS:-$DEFAULT_TABLET_HOSTS}"
+      return
+    fi
+  fi
+  ok "connected to $RM_HOST"
+
+  local model
+  model="$(tablet "cat /sys/devices/soc0/machine")"
+  if [[ "$model" == "reMarkable 2"* ]]; then ok "$model"; else lacking "a reMarkable 2: this is a \"$model\", which Marginalia doesn't support"; fi
+  firmware="$(tablet "sed -n 's/^IMG_VERSION=\"\\(.*\\)\"/\\1/p' /etc/os-release")"
+  if [[ -z "$firmware" ]]; then
+    lacking "a firmware version the tablet can name; update it to $OLDEST_TRIED_FIRMWARE or newer"
+  elif [[ "$(printf '%s\n' "$OLDEST_TRIED_FIRMWARE" "$firmware" | sort -V | head -n 1)" == "$OLDEST_TRIED_FIRMWARE" ]]; then
+    ok "firmware $firmware"
+  else
+    lacking "firmware $OLDEST_TRIED_FIRMWARE or newer: the tablet has $firmware. Update it in its settings"
+  fi
+}
+
+# The link for this firmware and this computer on reMarkable's own page.
+sdk_link() {
+  curl -fsSL "$SDK_PAGE" | grep -oE "$SDK_HOST/[A-Za-z0-9._/-]+\.sh" | grep -F "/$1/" | grep -E -- "-rm2-public-$(uname -m)-toolchain\.sh$" | sort -u | head -n 1
+}
+
+install_sdk() {
+  local version="$1" folder="$2" link download
+  link="$(sdk_link "$version" || true)"
+  if [[ -z "$link" ]]; then
+    note "No SDK for $version on $SDK_PAGE. A close version may work: install one in"
+    note ".toolchain/rm2-<version> and set RM_SDK_VERSION in $SETTINGS_FILE."
+    return 1
+  fi
+  note "$link"
+  confirm "Download this SDK from reMarkable and install it in .toolchain? It takes a few GB." || return 1
+  download="$(mktemp -d)"
+  curl -fL --progress-bar "$link" -o "$download/sdk.sh" && sh "$download/sdk.sh" -y -d "$folder"
+  local result=$?
+  rm -r "$download"
+  return "$result"
+}
+
+check_sdk() {
+  step "reMarkable's SDK"
+  local version="${RM_SDK_VERSION:-${firmware:-}}"
+  if [[ -z "$version" ]]; then
+    lacking "the SDK: connect the tablet first, so the right version can be picked"
+    return
+  fi
+  local folder="$ROOT/.toolchain/rm2-$version"
+  if [[ -d "$folder" ]] || install_sdk "$version" "$folder"; then
+    ok "SDK $version"
+    export RM_SDK_VERSION="$version"
+  else
+    lacking "the SDK for $version"
+  fi
+}
+
+write_settings() {
+  step "Your settings"
+  if [[ -f "$SETTINGS_FILE" ]]; then
+    ok "$SETTINGS_FILE"
+  elif [[ "$check_only" == yes ]]; then
+    note "$SETTINGS_FILE doesn't exist yet; the defaults are used."
+  else
+    mkdir -p "$CONFIG_DIR"
+    sed "s/^#RM_SDK_VERSION=.*/RM_SDK_VERSION=$RM_SDK_VERSION/" "$ROOT/tools/computer.conf.example" > "$SETTINGS_FILE"
+    ok "made $SETTINGS_FILE; change anything you like there"
+  fi
+  if [[ -f "$AI_CONFIG" ]]; then
+    ok "$AI_CONFIG (AI keys)"
+  elif [[ "$check_only" == yes ]]; then
+    note "No AI keys yet; AI is optional."
+  else
+    mkdir -p "$(dirname "$AI_CONFIG")"
+    (umask 077 && cp "$ROOT/tools/config.json.example" "$AI_CONFIG")
+    note "AI is optional: put a key in $AI_CONFIG, then run tools/marginalia-device push-config"
+  fi
+}
+
+install_marginalia() {
+  step "Install"
+  confirm "Build Marginalia and copy it to the tablet? The first build takes some minutes." || return 0
+  export RM_HOST RM_PORT
+  "$ROOT/tools/marginalia-device" deploy
+  note "Starting it puts reMarkable's own screen away until you leave Marginalia"
+  note "(swipe down with three fingers, then Exit to reMarkable). Save what's open first."
+  if confirm "Start it now?"; then
+    "$ROOT/tools/marginalia-device" start
+  else
+    note "Start it any time with tools/marginalia-device start"
+  fi
+}
+
+case "${1:-}" in
+  "") ;;
+  --check) check_only=yes ;;
+  *) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+
+firmware=""
+check_computer
+stop_if_missing
+connect_tablet
+stop_if_missing
+check_sdk
+stop_if_missing
+write_settings
+if [[ "$check_only" == yes ]]; then
+  step "$([[ "$missing" == 0 ]] && echo "Ready: tools/setup can install Marginalia." || echo "$missing missing.")"
+  exit "$((missing > 0))"
+fi
+install_marginalia

@@ -1,0 +1,30 @@
+# Marginalia's settings on this computer. tools/setup copies this file to
+# ~/.config/marginalia/computer.conf; edit it there. Every tool reads it, and a
+# variable set in the environment wins over it. Lines starting with # are off.
+
+# The tablet's addresses, tried in order; host or host:port. The first is the
+# USB cable, the second its Tailscale name (tools/marginalia-tailscale).
+#RM_HOSTS=10.11.99.1 marginalia-tablet:2222
+
+# The tablet's name on your tailnet, if you install Tailscale on it. Change
+# RM_HOSTS to match.
+#TAILSCALE_HOSTNAME=marginalia-tablet
+
+# Time zone of the tablet's clock (default: this computer's).
+#RM_TZ=Europe/Oslo
+
+# A folder of your own JPEG or PNG pictures for the lock screen. Each picture's
+# file name becomes its title. Takes effect at the next deploy.
+#LOCK_SCREEN_ART=~/Pictures/Lock screen
+
+# Where new coding agents can start, inside your home folder, separated by commas.
+#AGENT_FOLDERS=Documents/Misc, Documents/Projects
+
+# The reMarkable SDK to build with; tools/setup picks the one for your firmware.
+#RM_SDK_VERSION=3.29.1.0
+
+# Tablet mode: where the tablet's bottom edge points (right, left, top, bottom),
+# how it maps to the screen (fill, fit, stretch), and which monitor (from 0).
+#RM_ORIENTATION=right
+#RM_MODE=fill
+#RM_MONITOR=0

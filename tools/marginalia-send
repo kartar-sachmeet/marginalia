@@ -9,12 +9,14 @@
 # It is saved as an EPUB in the local library and copied to the tablet, where
 # it appears in "Web articles" within a few seconds (Marginalia need not restart).
 #
-#   RM_HOST  tablet address (default 10.11.99.1)
+# It finds the tablet over USB or Tailscale; see tools/computer.conf.example.
 set -euo pipefail
 
 readonly ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-readonly RM_HOST="${RM_HOST:-10.11.99.1}"
-readonly SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5)
+source "$ROOT/tools/lib/settings.sh"
+# Without a tablet, articles are saved here for later.
+find_tablet || RM_HOST="$USB_TABLET_HOST" RM_PORT=22
+readonly SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o "Port=$RM_PORT")
 readonly BINARY="$ROOT/target/release/marginalia"
 # Same layout on both ends: <data dir>/books/articles (see library/store.rs).
 readonly LOCAL_ARTICLES="${MARGINALIA_HOME:-$HOME/.local/share/marginalia}/books/articles"
