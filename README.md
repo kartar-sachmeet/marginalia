@@ -44,6 +44,8 @@ Ebooks chip beside the folder chips, and notebooks straight below as covers), an
   erasable) and works the answer out on a scrollable sheet in the panel: steps, diagrams and
   graphs, one answer under the other, so follow-ups build on it. Drag the sheet with a finger,
   or use its floating buttons (up, down, taller/shorter, clear); write on it with the pen too.
+- **Recent.** The home screen's first row of cards is the four documents you last read or edited, from
+  any folder, books included. Things that only arrived don't show there until you open them.
 - **Search.** The magnifying glass in the library's top bar finds folders and documents by name,
   in every folder at once: type parts of words on the on-screen keyboard, in any order. Each
   result says which folder it is in. Handwriting and the text inside books aren't searched.
@@ -114,7 +116,7 @@ Check the UI without a window:
 
 ```sh
 cargo run --release -- --screenshot reader-settings /tmp/shot.png
-# scenes: library search search-results notebook lasso ai-panel ai-note reader reader-settings contents reader-notes reader-magnifier
+# scenes: library library-recents search search-results notebook lasso ai-panel ai-note reader reader-settings contents reader-notes reader-magnifier
 #         settings settings-password new-agent tablet tablet-connected pdf pdf-magnifier pdf-zoom pdf-pinching library-pdf, or pdf:<file.pdf>[:<page>] to open any PDF at a page
 ```
 

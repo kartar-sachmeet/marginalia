@@ -280,6 +280,16 @@ impl Library {
         docs
     }
 
+    /// The documents last read or edited, newest first, wherever they are. Ones
+    /// that only arrived (a book copied over, an agent's reply) don't count
+    /// until they are opened.
+    pub fn recent(&self, count: usize) -> Vec<&DocumentMeta> {
+        let mut documents: Vec<&DocumentMeta> = self.documents.iter().filter(|d| !d.unread && d.modified > d.created).collect();
+        SortOrder::Recent.sort(&mut documents);
+        documents.truncate(count);
+        documents
+    }
+
     /// Marks a document as just opened or edited: it sorts first and is no longer unread.
     pub fn touch(&mut self, id: &str) {
         if let Some(doc) = self.document_mut(id) {
@@ -421,6 +431,18 @@ mod tests {
         library.sort = SortOrder::Added;
         assert_eq!(names(&library), ["cherry", "Apple", "banana"]);
         assert_eq!(SortOrder::Added.next(), SortOrder::Recent);
+    }
+
+    #[test]
+    fn recent_lists_what_was_opened_since_it_arrived() {
+        let mut library = Library { sort: SortOrder::Title, ..Library::default() };
+        let folder = library.create_folder("Projects", None);
+        for (name, created, modified, unread) in [("read", 1, 20, false), ("arrived", 50, 50, false), ("unread", 1, 40, true), ("edited", 1, 30, false), ("older", 1, 10, false)] {
+            let id = library.create_document(name, DocumentKind::Notebook, Some(folder.clone()));
+            let doc = library.document_mut(&id).unwrap();
+            (doc.created, doc.modified, doc.unread) = (created, modified, unread);
+        }
+        assert_eq!(library.recent(2).iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["edited", "read"]);
     }
 
     #[test]

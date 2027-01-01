@@ -67,6 +67,12 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
     }
     let mut ctx = crate::build_context()?;
     seed_library(&mut ctx)?;
+    if scene == "library-recents" {
+        // As if every document had been opened, the last one most recently.
+        for (order, document) in ctx.library.documents.iter_mut().enumerate() {
+            document.modified = document.created + 1 + order as u64;
+        }
+    }
     let pdf_id = ctx.library.documents.iter().find(|d| matches!(d.kind, DocumentKind::Pdf { .. })).map(|d| d.id.clone());
     if scene == "reader-helper" {
         seed_helper_sheets(&ctx)?;
@@ -279,7 +285,7 @@ const COLLECTION_GRID_TOP: f32 = 120.0;
 
 fn play(scene: &str, app: &mut App) -> anyhow::Result<()> {
     match scene {
-        "library" => {}
+        "library" | "library-recents" => {}
         "library-pdf" => open_drawer_item(app, EBOOKS_ITEM),
         "search" | "search-results" => {
             tap(app, SEARCH_BUTTON.0, SEARCH_BUTTON.1);

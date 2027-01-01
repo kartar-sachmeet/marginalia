@@ -1,7 +1,7 @@
 //! The home screen, laid out like the stock launcher (firmware 3.x): a top bar
 //! with the menu button, the title and the create buttons; folders as a strip
-//! of chips, led by an Ebooks chip that holds every book; and notebooks
-//! straight below as a grid of covers. The collections (favorites, ebooks, …),
+//! of chips, led by an Ebooks chip that holds every book; a row of what was
+//! last read or edited, from any folder; and notebooks below as a grid of covers. The collections (favorites, ebooks, …),
 //! tablet mode and exit live in a drawer behind the menu button.
 
 use super::page_render::thumbnail;
@@ -80,6 +80,10 @@ const GRID_ROWS: usize = 3;
 /// Rows of cards above the search keyboard.
 const GRID_ROWS_OVER_KEYBOARD: usize = 2;
 const GRID_GAP: f32 = 40.0;
+/// Added to the gap above a row of cards that has a heading.
+const HEADING_ROOM: f32 = 24.0;
+const HEADING_HEIGHT: f32 = 36.0;
+const RECENTS_HEADING: &str = "Recent";
 const CARD_TITLE_HEIGHT: f32 = 76.0;
 const PAGER_HEIGHT: f32 = 100.0;
 const MENU_WIDTH: f32 = 420.0;
@@ -104,10 +108,14 @@ const BADGE_PADDING: f32 = 14.0;
 const BADGE_INSET: f32 = 12.0;
 const NEW_BADGE_LABEL: &str = "New";
 
-/// Where things sit for the current folder: chips for its folders, then the grid.
+/// Where things sit for the current folder: chips for its folders, at home a
+/// row of recent documents, then the grid.
 struct Layout {
     chips: Vec<(Rect, Card)>,
-    grid_top: f32,
+    recents: Vec<(Rect, Card)>,
+    /// Where one page's cards go.
+    slots: Vec<Rect>,
+    /// Every page's cards.
     cards: Vec<Card>,
 }
 
@@ -246,23 +254,30 @@ impl LibraryView {
     fn layout(&self, library: &Library) -> Layout {
         let mut cards = self.cards(library);
         if let Some(search) = &self.search {
-            return Layout { chips: Vec::new(), grid_top: search.results_area().y, cards };
+            let rows = if search.keyboard_open() { GRID_ROWS_OVER_KEYBOARD } else { GRID_ROWS };
+            let slots = (0..rows * GRID_COLUMNS).map(|slot| Self::card_rect(search.results_area().y, slot)).collect();
+            return Layout { chips: Vec::new(), recents: Vec::new(), slots, cards };
         }
         let chip_slots = if matches!(self.section, Section::MyFiles | Section::QuickNotes) { GRID_COLUMNS * MAX_FOLDER_CHIP_ROWS } else { 0 };
         let folder_count = cards.iter().take_while(|card| !matches!(card, Card::Document(_))).count().min(chip_slots);
         let chips: Vec<(Rect, Card)> = cards.drain(..folder_count).enumerate().map(|(index, card)| (Self::chip_rect(index), card)).collect();
         let chip_rows = chips.len().div_ceil(GRID_COLUMNS);
         let grid_top = TOPBAR_HEIGHT + chip_rows as f32 * (FOLDER_CHIP_HEIGHT + FOLDER_CHIP_GAP);
-        Layout { chips, grid_top, cards }
-    }
-
-    fn cards_per_page(&self) -> usize {
-        let over_keyboard = self.search.as_ref().is_some_and(SearchBox::keyboard_open);
-        GRID_COLUMNS * if over_keyboard { GRID_ROWS_OVER_KEYBOARD } else { GRID_ROWS }
+        let recent = if self.is_home() { library.recent(GRID_COLUMNS) } else { Vec::new() };
+        if recent.is_empty() {
+            let slots = (0..GRID_ROWS * GRID_COLUMNS).map(|slot| Self::card_rect(grid_top, slot)).collect();
+            return Layout { chips, recents: Vec::new(), slots, cards };
+        }
+        // Both the recent row and the grid under it have a heading.
+        let rows_top = grid_top + 2.0 * HEADING_ROOM;
+        let recents = recent.into_iter().enumerate().map(|(slot, d)| (Self::card_rect(rows_top, slot).translate(0.0, -HEADING_ROOM), Card::Document(d.id.clone()))).collect();
+        let slots = (GRID_COLUMNS..GRID_ROWS * GRID_COLUMNS).map(|slot| Self::card_rect(rows_top, slot)).collect();
+        Layout { chips, recents, slots, cards }
     }
 
     fn page_count(&self, library: &Library) -> usize {
-        self.layout(library).cards.len().div_ceil(self.cards_per_page()).max(1)
+        let layout = self.layout(library);
+        layout.cards.len().div_ceil(layout.slots.len()).max(1)
     }
 
     fn column_width() -> f32 {
@@ -435,14 +450,14 @@ impl LibraryView {
         Action::Redraw
     }
 
-    /// A folder chip or a grid card under `pos`.
+    /// A folder chip, a recent document or a grid card under `pos`.
     fn card_at(&self, pos: Point, library: &Library) -> Option<Card> {
         let layout = self.layout(library);
-        if let Some((_, card)) = layout.chips.iter().find(|(rect, _)| rect.contains(pos)) {
+        if let Some((_, card)) = layout.chips.iter().chain(&layout.recents).find(|(rect, _)| rect.contains(pos)) {
             return Some(card.clone());
         }
-        let first = self.page * self.cards_per_page();
-        (0..self.cards_per_page()).find(|&slot| Self::card_rect(layout.grid_top, slot).contains(pos)).and_then(|slot| layout.cards.get(first + slot).cloned())
+        let first = self.page * layout.slots.len();
+        layout.slots.iter().position(|rect| rect.contains(pos)).and_then(|slot| layout.cards.get(first + slot).cloned())
     }
 
     /// A press while the drawer is open: pick from it, or close it.
@@ -772,9 +787,18 @@ impl LibraryView {
     }
 
     fn draw_grid(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
-        let Layout { chips, grid_top, cards } = self.layout(&ctx.library);
+        let Layout { chips, recents, slots, cards } = self.layout(&ctx.library);
         for (rect, card) in &chips {
             Self::draw_folder_chip(canvas, ctx, *rect, card);
+        }
+        for (rect, card) in &recents {
+            self.draw_card(canvas, ctx, *rect, card);
+        }
+        if let Some((first, _)) = recents.first() {
+            draw_heading(canvas, &mut ctx.text, *first, RECENTS_HEADING);
+            if !cards.is_empty() {
+                draw_heading(canvas, &mut ctx.text, slots[0], section_name(Section::MyFiles));
+            }
         }
         if cards.is_empty() && chips.is_empty() {
             let message = match self.section {
@@ -788,10 +812,10 @@ impl LibraryView {
             ctx.text.draw_label(canvas, Face::SansRegular, UI_FONT_PX, area.inflate(-GRID_GAP), message, Gray::MID, Align::Center);
             return;
         }
-        let per_page = self.cards_per_page();
+        let per_page = slots.len();
         let first = self.page * per_page;
-        for (slot, card) in cards.iter().skip(first).take(per_page).enumerate() {
-            self.draw_card(canvas, ctx, Self::card_rect(grid_top, slot), card);
+        for (rect, card) in slots.iter().zip(cards.iter().skip(first)) {
+            self.draw_card(canvas, ctx, *rect, card);
         }
         let pages = cards.len().div_ceil(per_page);
         if pages > 1 {
@@ -899,6 +923,12 @@ impl LibraryView {
             icon_button(canvas, badge, Icon::Sparkle, true);
         }
     }
+}
+
+/// A heading over the row of cards that starts with `first_card`.
+fn draw_heading(canvas: &mut Canvas, text: &mut TextRenderer, first_card: Rect, heading: &str) {
+    let row = Rect::new(first_card.x, first_card.y - HEADING_HEIGHT, SCREEN_WIDTH as f32 - 2.0 * GRID_GAP, HEADING_HEIGHT);
+    text.draw_label(canvas, Face::SansBold, SMALL_FONT_PX, row, heading, Gray::DARK, Align::Left);
 }
 
 fn draw_sidebar_entry(canvas: &mut Canvas, text: &mut TextRenderer, rect: Rect, icon: Icon, name: &str, selected: bool) {
