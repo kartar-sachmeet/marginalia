@@ -2,6 +2,8 @@
 name = "marginalia"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/kartar-sachmeet/marginalia"
 description = "A fast, pen-first launcher for the reMarkable 2 with notebooks, ebooks and Claude built in"
 
 [dependencies]

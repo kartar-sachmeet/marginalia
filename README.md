@@ -393,4 +393,18 @@ device/        marginalia-display (Qt e-ink front end) and the on-tablet run scr
 tools/         setup, build-device, marginalia-device, marginalia-tablet (+ remouse-pen), marginalia-send
 ```
 
-Fonts: Noto Sans/Serif and Liberation Serif (SIL Open Font License), bundled in the binary.
+## License
+
+Copyright (C) 2026-2027 Sachmeet Singh Bhatia
+
+Marginalia is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License](LICENSE) as published by the Free Software Foundation, either
+version 3 of the License, or (at your option) any later version. It comes with no warranty.
+If you share a changed version, share its source under the same license.
+
+Some files that come with it keep their own licenses:
+
+- **Fonts** (`assets/fonts`, bundled in the binary): Noto Sans/Serif and Liberation Serif, under the
+  SIL Open Font License ([Noto](assets/fonts/LICENSE-Noto.txt), [Liberation](assets/fonts/LICENSE-Liberation.txt)).
+- **Lock screen art** (`assets/lockscreen`): each picture's source, photographer and license are in
+  [`art.json`](assets/lockscreen/art.json). They were made grayscale and resized.
