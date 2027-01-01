@@ -18,6 +18,7 @@ mod permission_popup;
 mod quick_menu;
 mod reader_pages;
 mod reader_view;
+mod search_box;
 mod settings_panel;
 mod status_bar;
 mod tablet_link;
@@ -315,7 +316,7 @@ impl App {
             return;
         }
         let action = match &mut self.route {
-            Route::Library(view) => view.handle(&event, &mut self.ctx),
+            Route::Library(view) => view.handle(&event, &mut self.canvas, &mut self.ctx),
             Route::Notebook(view) => view.handle(&event, &mut self.canvas, &mut self.ctx),
             Route::Reader(view) => view.handle(&event, &mut self.canvas, &mut self.ctx),
             Route::Tablet(view) => view.handle(&event),

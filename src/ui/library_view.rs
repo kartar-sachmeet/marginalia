@@ -5,6 +5,7 @@
 //! tablet mode and exit live in a drawer behind the menu button.
 
 use super::page_render::thumbnail;
+use super::search_box::{SearchBox, SearchInput};
 use crate::board::paint::{Painter, View, PAPER};
 use super::theme::*;
 use super::widgets::{draw_menu, hline, icon_button, menu_rows, text_button, vline};
@@ -76,7 +77,8 @@ const DOTS_MIN_STEP: Duration = Duration::from_millis(400);
 
 const GRID_COLUMNS: usize = 4;
 const GRID_ROWS: usize = 3;
-const CARDS_PER_PAGE: usize = GRID_COLUMNS * GRID_ROWS;
+/// Rows of cards above the search keyboard.
+const GRID_ROWS_OVER_KEYBOARD: usize = 2;
 const GRID_GAP: f32 = 40.0;
 const CARD_TITLE_HEIGHT: f32 = 76.0;
 const PAGER_HEIGHT: f32 = 100.0;
@@ -95,6 +97,7 @@ const SORT_BUTTON_WIDTH: f32 = 170.0;
 /// The reading-progress bar along the bottom of a book's cover.
 const PROGRESS_BAR_HEIGHT: f32 = 8.0;
 const HOME_TITLE: &str = "Marginalia";
+const SEARCH_TITLE: &str = "Search";
 /// The black pill counting unread agent replies on a folder, or marking a new one.
 const BADGE_HEIGHT: f32 = 40.0;
 const BADGE_PADDING: f32 = 14.0;
@@ -120,6 +123,8 @@ pub struct LibraryView {
     /// Latest replies of agents asked to end, until they move to the archive.
     ending: HashSet<ItemId>,
     running: RunningDots,
+    /// Searching the whole library; the folder underneath comes back after it.
+    search: Option<SearchBox>,
 }
 
 /// The dots on the cards of agents at work. Each step repaints one card's dots
@@ -168,7 +173,7 @@ fn draw_dots(canvas: &mut Canvas, area: Rect, filled: usize) {
 
 impl LibraryView {
     pub fn new() -> Self {
-        Self { drawer_open: false, section: Section::MyFiles, folder: None, page: 0, menu: None, press: None, thumbnails: HashMap::new(), covers: Covers::new(config::covers_dir()), ending: HashSet::new(), running: RunningDots::new() }
+        Self { drawer_open: false, section: Section::MyFiles, folder: None, page: 0, menu: None, press: None, thumbnails: HashMap::new(), covers: Covers::new(config::covers_dir()), ending: HashSet::new(), running: RunningDots::new(), search: None }
     }
 
     /// Back at the library after a document: the folder it showed may have gone
@@ -186,6 +191,7 @@ impl LibraryView {
     }
 
     pub fn show_folder(&mut self, id: ItemId) {
+        self.search = None;
         self.section = Section::MyFiles;
         self.folder = Some(id);
         self.page = 0;
@@ -194,6 +200,10 @@ impl LibraryView {
     // ----- content ------------------------------------------------------------
 
     fn cards(&self, library: &Library) -> Vec<Card> {
+        if let Some(search) = &self.search {
+            let folders = library.folders_named(search.query()).into_iter().map(|f| Card::Folder(f.id.clone()));
+            return folders.chain(library.documents_named(search.query()).into_iter().map(|d| Card::Document(d.id.clone()))).collect();
+        }
         let documents = |filter: &dyn Fn(&DocumentMeta) -> bool| -> Vec<Card> {
             library.documents_where(filter).into_iter().map(|d| Card::Document(d.id.clone())).collect()
         };
@@ -235,12 +245,24 @@ impl LibraryView {
     /// Folders get chips in folder views; everything else is a card.
     fn layout(&self, library: &Library) -> Layout {
         let mut cards = self.cards(library);
+        if let Some(search) = &self.search {
+            return Layout { chips: Vec::new(), grid_top: search.results_area().y, cards };
+        }
         let chip_slots = if matches!(self.section, Section::MyFiles | Section::QuickNotes) { GRID_COLUMNS * MAX_FOLDER_CHIP_ROWS } else { 0 };
         let folder_count = cards.iter().take_while(|card| !matches!(card, Card::Document(_))).count().min(chip_slots);
         let chips: Vec<(Rect, Card)> = cards.drain(..folder_count).enumerate().map(|(index, card)| (Self::chip_rect(index), card)).collect();
         let chip_rows = chips.len().div_ceil(GRID_COLUMNS);
         let grid_top = TOPBAR_HEIGHT + chip_rows as f32 * (FOLDER_CHIP_HEIGHT + FOLDER_CHIP_GAP);
         Layout { chips, grid_top, cards }
+    }
+
+    fn cards_per_page(&self) -> usize {
+        let over_keyboard = self.search.as_ref().is_some_and(SearchBox::keyboard_open);
+        GRID_COLUMNS * if over_keyboard { GRID_ROWS_OVER_KEYBOARD } else { GRID_ROWS }
+    }
+
+    fn page_count(&self, library: &Library) -> usize {
+        self.layout(library).cards.len().div_ceil(self.cards_per_page()).max(1)
     }
 
     fn column_width() -> f32 {
@@ -257,10 +279,13 @@ impl LibraryView {
     /// At the top level of My files the screen is titled after the app, as the
     /// stock launcher's home is; elsewhere after the collection or folder.
     fn is_home(&self) -> bool {
-        self.section == Section::MyFiles && self.folder.is_none()
+        self.search.is_none() && self.section == Section::MyFiles && self.folder.is_none()
     }
 
     fn title(&self, library: &Library) -> String {
+        if self.search.is_some() {
+            return SEARCH_TITLE.to_owned();
+        }
         if self.is_home() {
             return HOME_TITLE.to_owned();
         }
@@ -317,6 +342,11 @@ impl LibraryView {
         Rect::new(quick_note.x - TOP_BAR_GAP - SORT_BUTTON_WIDTH, quick_note.y, SORT_BUTTON_WIDTH, quick_note.h)
     }
 
+    fn search_button() -> Rect {
+        let sort = Self::sort_button();
+        Rect::new(sort.x - TOP_BAR_GAP - TOOL_BUTTON_SIZE, sort.y, TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE)
+    }
+
     fn up_button() -> Rect {
         Self::menu_button().translate(TOOL_BUTTON_SIZE + TOP_BAR_GAP, 0.0)
     }
@@ -328,8 +358,8 @@ impl LibraryView {
         Rect::new(GRID_GAP + col as f32 * (Self::column_width() + GRID_GAP), grid_top + GRID_GAP + row as f32 * (height + GRID_GAP), Self::column_width(), height)
     }
 
-    fn pager_button(next: bool) -> Rect {
-        let area = Self::content_area();
+    fn pager_button(&self, next: bool) -> Rect {
+        let area = self.search.as_ref().map_or_else(Self::content_area, SearchBox::results_area);
         let y = area.bottom() - PAGER_HEIGHT + (PAGER_HEIGHT - TOOL_BUTTON_SIZE) / 2.0;
         let center = area.center().x;
         let x = if next { center + 120.0 } else { center - 120.0 - TOOL_BUTTON_SIZE };
@@ -381,18 +411,22 @@ impl LibraryView {
 
     // ----- input --------------------------------------------------------------
 
-    pub fn handle(&mut self, event: &InputEvent, ctx: &mut UiContext) -> Action {
+    pub fn handle(&mut self, event: &InputEvent, canvas: &mut Canvas, ctx: &mut UiContext) -> Action {
         match *event {
+            InputEvent::Key(Key::Escape) if self.search.is_some() => {
+                self.close_search();
+                Action::Redraw
+            }
             InputEvent::Key(Key::Right) | InputEvent::Swipe { direction: SwipeDirection::Forward } => self.turn_page(SwipeDirection::Forward, ctx),
             InputEvent::Key(Key::Left) | InputEvent::Swipe { direction: SwipeDirection::Backward } => self.turn_page(SwipeDirection::Backward, ctx),
-            InputEvent::Pen { phase: Phase::Down, pos, .. } => self.press(pos, ctx),
+            InputEvent::Pen { phase: Phase::Down, pos, .. } => self.press(pos, canvas, ctx),
             InputEvent::Pen { phase: Phase::Up, pos, .. } => self.release(pos, ctx),
             _ => Action::None,
         }
     }
 
     fn turn_page(&mut self, direction: SwipeDirection, ctx: &UiContext) -> Action {
-        let pages = self.layout(&ctx.library).cards.len().div_ceil(CARDS_PER_PAGE).max(1);
+        let pages = self.page_count(&ctx.library);
         match direction {
             SwipeDirection::Forward if self.page + 1 < pages => self.page += 1,
             SwipeDirection::Backward if self.page > 0 => self.page -= 1,
@@ -407,8 +441,8 @@ impl LibraryView {
         if let Some((_, card)) = layout.chips.iter().find(|(rect, _)| rect.contains(pos)) {
             return Some(card.clone());
         }
-        let first = self.page * CARDS_PER_PAGE;
-        (0..CARDS_PER_PAGE).find(|&slot| Self::card_rect(layout.grid_top, slot).contains(pos)).and_then(|slot| layout.cards.get(first + slot).cloned())
+        let first = self.page * self.cards_per_page();
+        (0..self.cards_per_page()).find(|&slot| Self::card_rect(layout.grid_top, slot).contains(pos)).and_then(|slot| layout.cards.get(first + slot).cloned())
     }
 
     /// A press while the drawer is open: pick from it, or close it.
@@ -416,6 +450,7 @@ impl LibraryView {
         self.drawer_open = false;
         for (index, (section, _, _)) in SECTIONS.iter().enumerate() {
             if Self::sidebar_item(index).contains(pos) {
+                self.search = None;
                 self.section = *section;
                 self.folder = (*section == Section::QuickNotes).then(|| ctx.library.quick_notes_folder());
                 self.page = 0;
@@ -431,12 +466,32 @@ impl LibraryView {
         Action::Redraw
     }
 
-    fn press(&mut self, pos: Point, ctx: &mut UiContext) -> Action {
+    fn press(&mut self, pos: Point, canvas: &mut Canvas, ctx: &mut UiContext) -> Action {
         if let Some(menu) = self.menu.take() {
             return self.choose_from_menu(menu, pos, ctx);
         }
         if self.drawer_open {
             return self.press_drawer(pos, ctx);
+        }
+        if let Some(search) = &mut self.search {
+            match search.press(pos, canvas, &mut ctx.text) {
+                SearchInput::Missed => {}
+                SearchInput::Consumed => return Action::None,
+                SearchInput::Painted => return Action::Painted,
+                SearchInput::Changed => {
+                    self.page = 0;
+                    return Action::Redraw;
+                }
+            }
+        }
+        if Self::search_button().contains(pos) {
+            if self.search.is_some() {
+                self.close_search();
+            } else {
+                self.search = Some(SearchBox::new());
+                self.page = 0;
+            }
+            return Action::Redraw;
         }
         if Self::menu_button().contains(pos) {
             self.drawer_open = true;
@@ -463,12 +518,12 @@ impl LibraryView {
             self.go_up(&ctx.library);
             return Action::Redraw;
         }
-        let pages = self.layout(&ctx.library).cards.len().div_ceil(CARDS_PER_PAGE).max(1);
-        if Self::pager_button(false).contains(pos) && self.page > 0 {
+        let pages = self.page_count(&ctx.library);
+        if self.pager_button(false).contains(pos) && self.page > 0 {
             self.page -= 1;
             return Action::Redraw;
         }
-        if Self::pager_button(true).contains(pos) && self.page + 1 < pages {
+        if self.pager_button(true).contains(pos) && self.page + 1 < pages {
             self.page += 1;
             return Action::Redraw;
         }
@@ -489,8 +544,17 @@ impl LibraryView {
         self.open(card, ctx)
     }
 
-    /// Up one folder in My files; from anywhere else, back home.
+    /// Back to the folder or collection the search was started from.
+    fn close_search(&mut self) {
+        self.search = None;
+        self.page = 0;
+    }
+
+    /// Up one folder in My files; out of a search; from anywhere else, back home.
     fn go_up(&mut self, library: &Library) {
+        if self.search.is_some() {
+            return self.close_search();
+        }
         self.folder = match (self.section, self.folder.as_deref()) {
             (Section::MyFiles, Some(id)) => library.folder(id).and_then(|f| f.parent.clone()),
             _ => None,
@@ -502,7 +566,8 @@ impl LibraryView {
     fn open(&mut self, card: Card, ctx: &mut UiContext) -> Action {
         match card {
             Card::Folder(id) => {
-                if self.section != Section::QuickNotes {
+                let found_by_search = self.search.take().is_some();
+                if found_by_search || self.section != Section::QuickNotes {
                     self.section = Section::MyFiles;
                 }
                 self.folder = Some(id);
@@ -522,6 +587,10 @@ impl LibraryView {
 
     pub fn tick(&mut self, canvas: &mut Canvas) -> Action {
         if self.covers.poll() {
+            return Action::Redraw;
+        }
+        if self.search.as_mut().is_some_and(SearchBox::poll) {
+            self.page = 0;
             return Action::Redraw;
         }
         let covered = self.drawer_open || self.menu.is_some();
@@ -596,6 +665,7 @@ impl LibraryView {
 
     /// Creates one of `CREATE_OPTIONS` in the current folder and opens it.
     fn create(&mut self, option: usize, ctx: &mut UiContext) -> Action {
+        self.search = None;
         let here = if self.section == Section::MyFiles { self.folder.clone() } else { None };
         let (base, kind, template, parent) = match option {
             0 => ("Notebook", DocumentKind::Notebook, Template::Lined, here),
@@ -631,6 +701,9 @@ impl LibraryView {
         self.running.cards.clear();
         self.draw_top_bar(canvas, ctx);
         self.draw_grid(canvas, ctx);
+        if let Some(search) = &self.search {
+            search.draw(canvas, &mut ctx.text);
+        }
         if self.drawer_open {
             self.draw_drawer(canvas, &mut ctx.text);
         }
@@ -667,10 +740,11 @@ impl LibraryView {
             icon_button(canvas, Self::up_button(), Icon::Back, false);
             left = Self::up_button().right() + TOP_BAR_GAP;
         }
-        let title = Rect::new(left, 0.0, Self::sort_button().x - left - TOP_BAR_GAP, TOPBAR_HEIGHT);
+        let title = Rect::new(left, 0.0, Self::search_button().x - left - TOP_BAR_GAP, TOPBAR_HEIGHT);
         let label = self.title(&ctx.library);
         let (face, size) = if label == HOME_TITLE { (Face::SerifBold, TITLE_FONT_PX) } else { (Face::SansBold, TITLE_FONT_PX * 0.8) };
         ctx.text.draw_label(canvas, face, size, title, &label, Gray::BLACK, Align::Left);
+        icon_button(canvas, Self::search_button(), Icon::Magnifier, self.search.is_some());
         text_button(canvas, &mut ctx.text, Self::sort_button(), ctx.library.sort.label(), false);
         icon_button(canvas, Self::quick_note_button(), Icon::QuickNote, false);
         icon_button(canvas, Self::create_button(), Icon::Plus, matches!(self.menu, Some(Menu::Create)));
@@ -704,23 +778,26 @@ impl LibraryView {
         }
         if cards.is_empty() && chips.is_empty() {
             let message = match self.section {
+                _ if self.search.as_ref().is_some_and(|search| search.query().is_empty()) => "Type part of a name to find it in any folder",
+                _ if self.search.is_some() => "Nothing has that in its name",
                 Section::Ebooks => "Drop .epub or .pdf files into the books folder to read them here",
                 Section::Favorites => "Long-press a document to add it to favorites",
                 _ => "Nothing here yet. Tap + to create a notebook, quick note or AI note",
             };
-            let area = Self::content_area();
+            let area = self.search.as_ref().map_or_else(Self::content_area, SearchBox::results_area);
             ctx.text.draw_label(canvas, Face::SansRegular, UI_FONT_PX, area.inflate(-GRID_GAP), message, Gray::MID, Align::Center);
             return;
         }
-        let first = self.page * CARDS_PER_PAGE;
-        for (slot, card) in cards.iter().skip(first).take(CARDS_PER_PAGE).enumerate() {
+        let per_page = self.cards_per_page();
+        let first = self.page * per_page;
+        for (slot, card) in cards.iter().skip(first).take(per_page).enumerate() {
             self.draw_card(canvas, ctx, Self::card_rect(grid_top, slot), card);
         }
-        let pages = cards.len().div_ceil(CARDS_PER_PAGE);
+        let pages = cards.len().div_ceil(per_page);
         if pages > 1 {
-            icon_button(canvas, Self::pager_button(false), Icon::ChevronLeft, false);
-            icon_button(canvas, Self::pager_button(true), Icon::ChevronRight, false);
-            let between = Rect::new(Self::pager_button(false).right(), Self::pager_button(false).y, Self::pager_button(true).x - Self::pager_button(false).right(), TOOL_BUTTON_SIZE);
+            icon_button(canvas, self.pager_button(false), Icon::ChevronLeft, false);
+            icon_button(canvas, self.pager_button(true), Icon::ChevronRight, false);
+            let between = Rect::new(self.pager_button(false).right(), self.pager_button(false).y, self.pager_button(true).x - self.pager_button(false).right(), TOOL_BUTTON_SIZE);
             ctx.text.draw_label(canvas, Face::SansRegular, UI_FONT_PX, between, &format!("{} / {pages}", self.page + 1), Gray::BLACK, Align::Center);
         }
     }
@@ -762,6 +839,7 @@ impl LibraryView {
                 let status = match (ending, running) {
                     (true, _) => ENDING_LABEL.to_owned(),
                     (_, true) => RUNNING_LABEL.to_owned(),
+                    _ if self.search.is_some() => location(&ctx.library, doc.parent.as_deref()),
                     _ => describe(&doc),
                 };
                 let title = format!("{star}{}", doc.name);
@@ -911,6 +989,14 @@ fn section_name(section: Section) -> &'static str {
 
 fn section_icon(section: Section) -> Icon {
     section_entry(section).map(|(_, _, icon)| *icon).unwrap_or(Icon::Folder)
+}
+
+/// Where a search result is: "Projects › Ideas".
+fn location(library: &Library, folder: Option<&str>) -> String {
+    match folder {
+        Some(_) => library.path_names(folder).join(" › "),
+        None => section_name(Section::MyFiles).to_owned(),
+    }
 }
 
 fn describe(doc: &DocumentMeta) -> String {

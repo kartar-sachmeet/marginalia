@@ -266,6 +266,12 @@ fn render_lock_screen(which: &str, out: &Path) -> anyhow::Result<()> {
 
 /// Drawer rows: Ebooks, and Tablet mode below the divider.
 const EBOOKS_ITEM: usize = 3;
+const SEARCH_BUTTON: (f32, f32) = (954.0, 60.0);
+const HIDE_KEYBOARD_BUTTON: (f32, f32) = (1239.0, 182.0);
+/// The search keyboard's N and O.
+const KEYS_N_O: [(f32, f32); 2] = [(969.0, 1716.0), (1169.0, 1528.0)];
+/// Longer than the pause in typing that the search waits for.
+const SEARCH_PAUSE: Duration = Duration::from_millis(500);
 const TABLET_MODE_ITEM: usize = 7;
 /// Top of the card grid: under one row of folder chips at home; right under the bar in collections.
 const HOME_GRID_TOP: f32 = 120.0 + 84.0 + 20.0;
@@ -275,6 +281,17 @@ fn play(scene: &str, app: &mut App) -> anyhow::Result<()> {
     match scene {
         "library" => {}
         "library-pdf" => open_drawer_item(app, EBOOKS_ITEM),
+        "search" | "search-results" => {
+            tap(app, SEARCH_BUTTON.0, SEARCH_BUTTON.1);
+            for (x, y) in KEYS_N_O {
+                tap(app, x, y);
+            }
+            std::thread::sleep(SEARCH_PAUSE);
+            settle(app);
+            if scene == "search-results" {
+                tap(app, HIDE_KEYBOARD_BUTTON.0, HIDE_KEYBOARD_BUTTON.1);
+            }
+        }
         "library-drawer" => tap(app, 56.0, 60.0),
         "library-read" => {
             // Read a few pages, go home: the card shows the page and the sort button cycles.

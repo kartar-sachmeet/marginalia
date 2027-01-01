@@ -6,6 +6,7 @@ pub mod import_notes;
 pub mod model;
 pub mod covers;
 mod page_ink;
+pub mod search;
 pub mod stock;
 mod stock_ink;
 pub mod store;

@@ -15,12 +15,18 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 /// shrinking it to the card smooths its text.
 const PDF_COVER_OVERSAMPLE: usize = 2;
 
-struct Request {
+/// A book's cover at one card size: cards are taller on some screens than others.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CoverKey {
     id: ItemId,
-    book: DocumentKind,
-    cached: PathBuf,
     width: usize,
     height: usize,
+}
+
+struct Request {
+    key: CoverKey,
+    book: DocumentKind,
+    cached: PathBuf,
 }
 
 enum Slot {
@@ -33,8 +39,8 @@ enum Slot {
 pub struct Covers {
     cache_dir: PathBuf,
     requests: Sender<Request>,
-    results: Receiver<(ItemId, Option<GrayImage>)>,
-    slots: HashMap<ItemId, Slot>,
+    results: Receiver<(CoverKey, Option<GrayImage>)>,
+    slots: HashMap<CoverKey, Slot>,
 }
 
 impl Covers {
@@ -44,7 +50,7 @@ impl Covers {
         std::thread::spawn(move || {
             for job in jobs {
                 let cover = load(&job);
-                if done.send((job.id, cover)).is_err() {
+                if done.send((job.key, cover)).is_err() {
                     break;
                 }
             }
@@ -55,13 +61,14 @@ impl Covers {
     /// The cover of book `id` (an EPUB or PDF document kind), sized
     /// `width`×`height`, or `None` while it loads (or if the book has none).
     pub fn get(&mut self, id: &ItemId, book: &DocumentKind, width: usize, height: usize) -> Option<&GrayImage> {
-        if !self.slots.contains_key(id) {
+        let key = CoverKey { id: id.clone(), width, height };
+        if !self.slots.contains_key(&key) {
             let cached = self.cache_dir.join(format!("{id}-{width}x{height}.png"));
-            let request = Request { id: id.clone(), book: book.clone(), cached, width, height };
+            let request = Request { key: key.clone(), book: book.clone(), cached };
             let slot = if self.requests.send(request).is_ok() { Slot::Loading } else { Slot::Missing };
-            self.slots.insert(id.clone(), slot);
+            self.slots.insert(key.clone(), slot);
         }
-        match self.slots.get(id) {
+        match self.slots.get(&key) {
             Some(Slot::Ready(image)) => Some(image),
             _ => None,
         }
@@ -70,24 +77,25 @@ impl Covers {
     /// Takes in finished covers; true if any arrived (the grid should redraw).
     pub fn poll(&mut self) -> bool {
         let mut arrived = false;
-        for (id, cover) in self.results.try_iter() {
+        for (key, cover) in self.results.try_iter() {
             arrived |= cover.is_some();
-            self.slots.insert(id, cover.map_or(Slot::Missing, Slot::Ready));
+            self.slots.insert(key, cover.map_or(Slot::Missing, Slot::Ready));
         }
         arrived
     }
 }
 
 fn load(request: &Request) -> Option<GrayImage> {
+    let CoverKey { width, height, .. } = request.key;
     if let Some(image) = std::fs::read(&request.cached).ok().and_then(|bytes| image::decode(&bytes)) {
         return Some(image);
     }
     let full = match &request.book {
         DocumentKind::Ebook { file } => epub_cover(file)?,
-        DocumentKind::Pdf { file } | DocumentKind::AgentReply { file } => pdf_first_page(file, request.width * PDF_COVER_OVERSAMPLE, request.height * PDF_COVER_OVERSAMPLE)?,
+        DocumentKind::Pdf { file } | DocumentKind::AgentReply { file } => pdf_first_page(file, width * PDF_COVER_OVERSAMPLE, height * PDF_COVER_OVERSAMPLE)?,
         _ => return None,
     };
-    let card = full.cropped_to_fill(request.width, request.height);
+    let card = full.cropped_to_fill(width, height);
     if let Err(error) = card.save_png(&request.cached) {
         eprintln!("marginalia: could not cache cover {}: {error}", request.cached.display());
     }

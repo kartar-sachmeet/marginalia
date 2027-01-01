@@ -1,4 +1,4 @@
-//! An on-screen keyboard, for typing what handwriting can't: Wi-Fi passwords.
+//! An on-screen keyboard, for typing what handwriting can't: Wi-Fi passwords and searches.
 //!
 //! Letters, with Shift for capitals, and a second layout for digits and
 //! symbols. Keys don't light up when pressed: on e-ink that would cost two
