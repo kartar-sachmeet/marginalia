@@ -47,6 +47,7 @@ pub enum Icon {
     Robot,
     /// A globe: the Web articles folder.
     Web,
+    Clock,
 }
 
 const ICON_LINE_WIDTH: f32 = 3.0;
@@ -141,6 +142,10 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, color: Gray) {
             line(canvas, &[(0.45, 0.1), (0.53, 0.42), (0.85, 0.5), (0.53, 0.58), (0.45, 0.9), (0.37, 0.58), (0.08, 0.5), (0.37, 0.42), (0.45, 0.1)]);
             line(canvas, &[(0.8, 0.1), (0.8, 0.3)]);
             line(canvas, &[(0.7, 0.2), (0.9, 0.2)]);
+        }
+        Icon::Clock => {
+            canvas.stroke_circle(unit(0.5, 0.5), rect.w * 0.38, color, ICON_LINE_WIDTH);
+            line(canvas, &[(0.5, 0.26), (0.5, 0.5), (0.66, 0.6)]);
         }
         Icon::Folder => line(canvas, &[(0.1, 0.25), (0.4, 0.25), (0.48, 0.35), (0.9, 0.35), (0.9, 0.8), (0.1, 0.8), (0.1, 0.25)]),
         Icon::ClaudeCode => {

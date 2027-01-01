@@ -12,17 +12,19 @@ use crate::gfx::{Canvas, TextRenderer};
 const MENU_WIDTH: f32 = 620.0;
 const MENU_TOP: f32 = 160.0;
 const ROW_HEIGHT: f32 = 110.0;
+pub const TOUR_LABEL: &str = "Show the tour";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Home,
     TabletMode,
     SwitchAi,
+    Tour,
     Exit,
     Close,
 }
 
-const CHOICES: [Choice; 5] = [Choice::Home, Choice::TabletMode, Choice::SwitchAi, Choice::Exit, Choice::Close];
+const CHOICES: [Choice; 6] = [Choice::Home, Choice::TabletMode, Choice::SwitchAi, Choice::Tour, Choice::Exit, Choice::Close];
 
 fn label(choice: Choice) -> String {
     match choice {
@@ -32,6 +34,7 @@ fn label(choice: Choice) -> String {
             Some(current) => format!("AI: {}  (tap to switch)", current.display_name()),
             None => "AI: no key set up".into(),
         },
+        Choice::Tour => TOUR_LABEL.into(),
         Choice::Exit => "Exit to reMarkable".into(),
         Choice::Close => "Close menu".into(),
     }
@@ -65,6 +68,7 @@ pub fn press(pos: Point) -> MenuResult {
             provider::switch_to_next();
             MenuResult::Stay
         }
+        Some(Choice::Tour) => MenuResult::Close(Action::ShowTour),
         Some(Choice::Exit) => MenuResult::Close(Action::Exit),
         Some(Choice::Close) | None => MenuResult::Close(Action::Redraw),
     }

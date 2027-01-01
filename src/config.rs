@@ -81,6 +81,11 @@ pub fn ai_auto_send_file() -> PathBuf {
     data_dir().join("ai-auto-send")
 }
 
+/// Present once the welcome tour was finished or skipped.
+pub fn welcome_tour_seen_file() -> PathBuf {
+    data_dir().join("welcome-tour-seen")
+}
+
 /// Remembers which AI service the quick menu last switched to.
 pub fn ai_provider_choice_file() -> PathBuf {
     data_dir().join("ai-provider")

@@ -25,6 +25,7 @@ mod status_bar;
 mod tablet_link;
 mod tablet_view;
 mod theme;
+mod welcome_tour;
 mod widgets;
 
 use crate::web::{Files, WebServer};
@@ -40,6 +41,8 @@ use lock_screen::LockScreen;
 use notebook_view::NotebookView;
 use reader_view::ReaderView;
 use tablet_view::TabletView;
+use welcome_tour::WelcomeTour;
+pub use welcome_tour::mark_seen as mark_tour_seen;
 use new_agent_view::NewAgentView;
 use settings_panel::{SettingsInput, SettingsPanel};
 use status_bar::StatusBar;
@@ -81,6 +84,8 @@ pub enum Action {
     EnterTabletMode,
     /// The New agent page: start a coding agent with a handwritten task.
     NewAgent,
+    /// The welcome tour, again.
+    ShowTour,
     /// Internal to views: the page corner was tapped or a finger swiped forward.
     NextPage,
     /// Internal to views: a finger swiped backward.
@@ -112,6 +117,7 @@ enum Route {
     Tablet(TabletView),
     Board(Box<BoardView>),
     NewAgent(Box<NewAgentView>),
+    Tour(WelcomeTour),
 }
 
 /// How often to look for books and articles copied in while running.
@@ -196,7 +202,7 @@ impl App {
             arrived: crate::library::agents::last_arrival(&crate::config::agents_dir()),
             replies_synced: Instant::now(),
             canvas: Canvas::new(SCREEN_WIDTH, SCREEN_HEIGHT),
-            route: Route::Library(LibraryView::new()),
+            route: if welcome_tour::is_due() { Route::Tour(WelcomeTour::new()) } else { Route::Library(LibraryView::new()) },
             needs_redraw: true,
             page_turned: false,
             exit_requested: false,
@@ -323,6 +329,7 @@ impl App {
             Route::Tablet(view) => view.handle(&event),
             Route::Board(view) => view.handle(&event, &mut self.canvas),
             Route::NewAgent(view) => view.handle(&event, &mut self.canvas, &mut self.ctx.text),
+            Route::Tour(view) => view.handle(&event, &mut self.canvas),
         };
         self.apply(action);
     }
@@ -390,7 +397,7 @@ impl App {
         match &mut self.route {
             Route::Notebook(view) => view.save(&mut self.ctx),
             Route::Reader(view) => view.save(&mut self.ctx),
-            Route::Library(_) | Route::Tablet(_) | Route::Board(_) | Route::NewAgent(_) => {}
+            Route::Library(_) | Route::Tablet(_) | Route::Board(_) | Route::NewAgent(_) | Route::Tour(_) => {}
         }
     }
 
@@ -427,7 +434,7 @@ impl App {
             Route::Reader(view) => view.tick(&mut self.canvas, &mut self.ctx),
             Route::Tablet(view) => view.tick(),
             Route::Board(view) => view.tick(&mut self.canvas, &mut self.ctx),
-            Route::NewAgent(_) => Action::None,
+            Route::NewAgent(_) | Route::Tour(_) => Action::None,
         };
         self.apply(action);
     }
@@ -452,7 +459,7 @@ impl App {
         }
         let Some(asked) = server.asked() else { return };
         let open = match &self.route {
-            Route::Library(_) | Route::Tablet(_) | Route::NewAgent(_) => None,
+            Route::Library(_) | Route::Tablet(_) | Route::NewAgent(_) | Route::Tour(_) => None,
             _ => self.open_document.as_deref(),
         };
         let (answer, changed) = Files { store: &self.ctx.store, library: &mut self.ctx.library, open }.answer(asked.request);
@@ -548,6 +555,10 @@ impl App {
             }
             Action::Open(id) => self.open(id),
             Action::EnterTabletMode => self.show(Route::Tablet(TabletView::enter())),
+            Action::ShowTour => {
+                self.close_current();
+                self.show(Route::Tour(WelcomeTour::new()));
+            }
             Action::NewAgent => self.show(Route::NewAgent(Box::new(NewAgentView::load()))),
         }
     }
@@ -587,7 +598,7 @@ impl App {
             Route::Reader(view) => view.save(&mut self.ctx),
             Route::Tablet(view) => view.leave(),
             Route::Board(view) => view.close(&mut self.ctx),
-            Route::Library(_) | Route::NewAgent(_) => {}
+            Route::Library(_) | Route::NewAgent(_) | Route::Tour(_) => {}
         }
     }
 
@@ -612,6 +623,7 @@ impl App {
                 Route::Tablet(view) => view.draw(&mut self.canvas, &mut self.ctx),
                 Route::Board(view) => view.draw(&mut self.canvas, &mut self.ctx),
                 Route::NewAgent(view) => view.draw(&mut self.canvas, &mut self.ctx.text),
+                Route::Tour(view) => view.draw(&mut self.canvas, &mut self.ctx.text),
             }
             self.draw_status();
             if self.menu_open {

@@ -65,6 +65,11 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(home.join("agents"))?;
         std::fs::write(home.join("agents/prompts.json"), SAMPLE_PROMPT)?;
     }
+    // `tour[:<page>]` shows the welcome tour; every other scene is past it.
+    let tour_page = scene.strip_prefix("tour").map(|page| page.trim_start_matches(':').parse::<usize>().unwrap_or(1));
+    if tour_page.is_none() {
+        crate::ui::mark_tour_seen();
+    }
     let mut ctx = crate::build_context()?;
     seed_library(&mut ctx)?;
     if scene == "library-recents" {
@@ -84,6 +89,15 @@ pub fn render(scene: &str, out: &Path) -> anyhow::Result<()> {
     let mut app = App::new(ctx);
     app.freeze_status(SCENE_STATUS);
     settle(&mut app);
+    if let Some(page) = tour_page {
+        for _ in 1..page {
+            app.handle(InputEvent::Key(Key::Right));
+            settle(&mut app);
+        }
+        app.canvas().save_png(out)?;
+        println!("{scene}: wrote {}", out.display());
+        return Ok(());
+    }
     // `settings` taps the clock to open the settings; `settings-password` goes
     // on to the password page for a network (with the emulator's pretend Wi-Fi).
     if let Some(page) = scene.strip_prefix("settings") {
@@ -577,7 +591,7 @@ fn settle_pdf(app: &mut App) {
 
 const SAMPLE_LAUNCH: &str = r#"{"machines":[{"name":"laptop","reachable":true,"agents":["claude-code","codex","antigravity","grok"],"spaces":[{"id":"sp0","name":"Coding"},{"id":"sp1","name":"Management"},{"id":"sp2","name":"Funding"},{"id":"sp3","name":"Opportunities"},{"id":"sp4","name":"Outside work"},{"id":"sp5","name":"Mathematics"},{"id":"sp6","name":"Learning"},{"id":"sp7","name":"Kept"}],"folders":[{"path":"/home/me/Documents/Misc","name":"Documents/Misc"},{"path":"/home/me/Documents/Projects","name":"Documents/Projects"}]},{"name":"desktop","reachable":false,"agents":[],"spaces":[],"folders":[]}]}"#;
 
-const SAMPLE_PROMPT: &str = r#"{"prompts":[{"id":"sample","agent_key":"zenbox-t9-0","address":"t9","name":"Marginalia","agent":"claude-code","title":"Bash command","kind":"permission","context":["Bash command","cargo test --release --features emulator","Run the whole test suite with the emulator backend","Do you want to proceed?"],"options":["Yes","Yes, and don't ask again for cargo test commands in /home/me/Projects/marginalia","No, and tell Claude what to do differently (esc)"]}]}"#;
+const SAMPLE_PROMPT: &str = r#"{"prompts":[{"id":"sample","agent_key":"computer-t9-0","address":"t9","name":"Marginalia","agent":"claude-code","title":"Bash command","kind":"permission","context":["Bash command","cargo test --release --features emulator","Run the whole test suite with the emulator backend","Do you want to proceed?"],"options":["Yes","Yes, and don't ask again for cargo test commands in /home/me/Projects/marginalia","No, and tell Claude what to do differently (esc)"]}]}"#;
 
 fn settle(app: &mut App) {
     let deadline = Instant::now() + SETTLE_TIMEOUT;
