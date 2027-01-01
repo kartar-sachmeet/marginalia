@@ -189,7 +189,7 @@ mod tests {
         };
         write(&article, &path).unwrap();
 
-        let book = crate::reader::Book::load(&path).unwrap();
+        let book = crate::reader::Book::load(&path, crate::reader::Typesetting::Styled).unwrap();
         assert_eq!(book.title, "Charts & Things");
         assert_eq!(book.images.len(), 1);
         assert_eq!((book.images[0].width, book.images[0].height), (64, 32));

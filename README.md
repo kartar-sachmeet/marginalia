@@ -8,8 +8,16 @@ Ebooks chip beside the folder chips, and notebooks straight below as covers), an
   is laid out right away, starting at your exact reading position. A background worker lays
   out your chapter first, then the nearest chapters. If you turn to a page it hasn't reached,
   that page is laid out on the spot and its chapter moves to the front of the queue.
+- **Books look like books.** Ebooks are set in their own styles: chapter titles, quotes and who
+  said them, verse, lists, small capitals, real bold and italics, and raised footnote marks. Long words are
+  hyphenated in English books. The chapter's name is at the top of each page and the page number at the
+  bottom; the top bar adds how many pages are left in the chapter.
+- **Themes & Settings.** The AA button opens a sheet with text size, six themes, and font, spacing,
+  margins, justified and bold text, with the page still in view. "Book styles" switches a book between its
+  own styles and the plain layout. Books you wrote in before styles existed stay plain, so notes stay in place.
 - **Linked table of contents.** The contents button in the reader's top bar lists the book's
-  chapters (from the EPUB, or from chapter headings); tap one to jump there.
+  chapters (from the EPUB, or from chapter headings) with their pages, and marks the one you're in;
+  tap one to jump there.
 - **Write on ebook pages.** Pen strokes on a page are kept as notes on that page and come back
   with its text; a pen tap still turns the page. The eraser end erases notes. Fingers never write.
 - **Web articles.** `tools/marginalia-send <url>` cleans up a web page on the computer (Readability,

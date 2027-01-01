@@ -17,6 +17,7 @@ mod pdf_zoom;
 mod permission_popup;
 mod quick_menu;
 mod reader_pages;
+mod reader_settings;
 mod reader_view;
 mod search_box;
 mod settings_panel;

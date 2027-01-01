@@ -20,7 +20,7 @@ pub fn render_page(page: &PageLayout, text: &mut TextRenderer, images: &mut Book
             None => canvas.stroke_rect(Rect::new(*x, *y, *width, *height), Gray::LIGHT, MISSING_IMAGE_OUTLINE),
         }
     }
-    for PlacedWord { x, baseline, text: word, face, px } in &page.words {
+    for PlacedWord { x, baseline, text: word, face, px, .. } in &page.words {
         text.draw(&mut canvas, *face, *px, *x, *baseline, word, Gray::BLACK);
     }
     canvas

@@ -24,8 +24,9 @@ use super::pdf_zoom::{PageMapping, PageZoom};
 use super::magnifier::{Magnifier, ZOOM};
 use super::page_corner::{CornerResult, PageCorner, Side};
 use super::reader_pages::{BookPages, Pages, PdfPages};
+use super::reader_settings::{self, SettingsChoice};
 use super::theme::*;
-use super::widgets::{hline, icon_button, popover, text_button};
+use super::widgets::{hline, icon_button, popover};
 use super::{Action, UiContext};
 use crate::ai::requests::{CanvasImage, HelpRequest, HelperReply, Selection};
 use crate::config::{SCREEN_HEIGHT, SCREEN_WIDTH};
@@ -37,9 +38,8 @@ use crate::ink::eraser::erase_at;
 use crate::ink::{InkTool, Stroke, StrokePoint};
 use crate::input::{classify_swipe, InputEvent, Key, PenEnd, Phase, SwipeDirection};
 use crate::library::{BookAnnotations, DocumentKind, ItemId, NotebookContent, ReadingProgress, TextItem};
-use crate::reader::layout::{FONT_STEP_PX, MARGIN_STEP, MAX_FONT_PX, MAX_MARGIN, MIN_FONT_PX, MIN_MARGIN};
 use crate::reader::images::BookImages;
-use crate::reader::{Book, FontFamily, LayoutSettings, Paginator, Position};
+use crate::reader::{Book, LayoutSettings, Paginator, Position, Typesetting};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,17 +48,16 @@ const CONTENTS_SIDE_PADDING: f32 = 48.0;
 /// Extra indent per nesting level of the table of contents.
 const CONTENTS_INDENT: f32 = 44.0;
 const CONTENTS_PAGER_HEIGHT: f32 = 120.0;
-/// Width of the bar marking the chapter you are reading.
-const CURRENT_MARKER_WIDTH: f32 = 8.0;
+/// The chapter you are reading is on a grey band this far inside its row.
+const CURRENT_ROW_INSET: f32 = 8.0;
 const ANNOTATION_TOOL: InkTool = InkTool::Fineliner;
 const MIN_STROKE_POINTS: usize = 2;
 /// Fingers wobble more than a pen tip while tapping.
 const FINGER_TAP_SLOP_PX: f32 = 30.0;
-const SETTINGS_ROW_HEIGHT: f32 = 96.0;
-const SETTINGS_WIDTH: f32 = 680.0;
-const SETTINGS_LABEL_WIDTH: f32 = 170.0;
-const LINE_SPACING_STEP: f32 = 0.1;
-const LINE_SPACING_RANGE: (f32, f32) = (1.0, 2.0);
+/// The chapter's name at the top of each page.
+const CHAPTER_NAME_CENTER: f32 = 66.0;
+const CHAPTER_NAME_PX: f32 = 22.0;
+const PAGE_NUMBER_WIDTH: f32 = 120.0;
 const FOOTER_BASELINE_FROM_BOTTOM: f32 = 40.0;
 /// Fraction of the screen width on each side that turns pages when tapped.
 const TURN_ZONE_FRACTION: f32 = 0.3;
@@ -94,18 +93,6 @@ enum Gesture {
 /// The table of contents overlay; `first` is the first entry shown.
 struct ContentsList {
     first: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsControl {
-    Family(usize),
-    SizeDown,
-    SizeUp,
-    SpacingDown,
-    SpacingUp,
-    MarginDown,
-    MarginUp,
-    Justify,
 }
 
 pub struct ReaderView {
@@ -156,9 +143,11 @@ impl ReaderView {
     pub fn open(id: ItemId, ctx: &mut UiContext) -> Result<Self, String> {
         let meta = ctx.library.document(&id).ok_or("document not found")?.clone();
         let saved = meta.position.unwrap_or_default();
+        let mut annotations = ctx.store.load_annotations(&id);
         let (pages, position) = match &meta.kind {
             DocumentKind::Ebook { file } => {
-                let book = Arc::new(Book::load(file).map_err(|e| e.to_string())?);
+                let typesetting = typesetting_for(&annotations);
+                let book = Arc::new(Book::load(file, typesetting).map_err(|e| e.to_string())?);
                 let position = if saved.chapter < book.chapters.len() { saved } else { Position::default() };
                 let images = BookImages::new(book.clone());
                 let paginator = Paginator::new(book, ctx.text.fonts().clone(), ctx.library.reader_settings, position);
@@ -178,10 +167,10 @@ impl ReaderView {
             }
             _ => return Err("not a book".into()),
         };
-        let mut annotations = ctx.store.load_annotations(&id);
         if matches!(pages, Pages::Pdf(_)) && annotations.pages.is_empty() {
             annotations = notes_from_pdf_notebook(ctx.store.load_notebook(&id));
         }
+        annotations.typesetting = pages.as_book().map(|book| book.paginator.book().typesetting);
         Ok(Self {
             id: id.clone(),
             pages,
@@ -308,6 +297,57 @@ impl ReaderView {
         ctx.save_library();
     }
 
+    /// Lays the book out again with or without its own styles. Notes stay where
+    /// they are on the page, so their text may move out from under them.
+    fn set_typesetting(&mut self, typesetting: Typesetting, ctx: &mut UiContext) {
+        let Some(current) = self.pages.as_book() else { return };
+        let (source, settings) = (current.paginator.book().source.clone(), current.paginator.settings());
+        let book = match Book::load(&source, typesetting) {
+            Ok(book) => Arc::new(book),
+            Err(error) => {
+                eprintln!("marginalia: could not lay the book out again: {error:#}");
+                return;
+            }
+        };
+        let images = BookImages::new(book.clone());
+        let paginator = Paginator::new(book, ctx.text.fonts().clone(), settings, self.position);
+        self.pages = Pages::Book(BookPages::new(paginator, images, self.position));
+        self.annotations.typesetting = Some(typesetting);
+        self.save_annotations(ctx);
+    }
+
+    /// The Themes & Settings sheet takes the bottom of the screen, as the AI
+    /// panel and the magnifier do, so those make way.
+    fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.contents = None;
+        self.ai.visible = false;
+        self.lasso.reset();
+        self.panel_hidden_for_lasso = false;
+        if self.magnifier.is_on() {
+            self.magnifier.toggle();
+        }
+    }
+
+    /// A press while the sheet is up: a choice on it, or beside it to close it.
+    fn press_settings(&mut self, pos: Point, ctx: &mut UiContext) -> Action {
+        let Some(settings) = self.pages.as_book().map(|book| book.paginator.settings()) else { return Action::None };
+        match reader_settings::press(pos, settings) {
+            SettingsChoice::Nothing => return Action::None,
+            SettingsChoice::Close => self.settings_open = false,
+            SettingsChoice::Change(changed) if changed == settings => return Action::None,
+            SettingsChoice::Change(changed) => self.apply_settings(changed, ctx),
+            SettingsChoice::ToggleBookStyles => {
+                let other = match self.annotations.typesetting {
+                    Some(Typesetting::Plain) => Typesetting::Styled,
+                    _ => Typesetting::Plain,
+                };
+                self.set_typesetting(other, ctx);
+            }
+        }
+        Action::Redraw
+    }
+
     // ----- layout of chrome ---------------------------------------------------
 
     fn top_button(slot_from_right: usize) -> Rect {
@@ -318,31 +358,6 @@ impl ReaderView {
 
     fn back_button() -> Rect {
         Rect::new(16.0, (TOPBAR_HEIGHT - TOOL_BUTTON_SIZE) / 2.0, TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE)
-    }
-
-    fn settings_rect() -> Rect {
-        const SETTINGS_ROWS: f32 = 5.0;
-        Rect::new(SCREEN_WIDTH as f32 - SETTINGS_WIDTH - 24.0, TOPBAR_HEIGHT + 12.0, SETTINGS_WIDTH, SETTINGS_ROWS * SETTINGS_ROW_HEIGHT + 24.0)
-    }
-
-    fn settings_controls() -> Vec<(Rect, SettingsControl)> {
-        const BUTTON: f32 = 76.0;
-        let area = Self::settings_rect().inflate(-12.0);
-        let row = |i: usize| area.y + i as f32 * SETTINGS_ROW_HEIGHT + (SETTINGS_ROW_HEIGHT - BUTTON) / 2.0;
-        let controls_x = area.x + SETTINGS_LABEL_WIDTH;
-        let controls_w = area.right() - controls_x;
-        let family_w = (controls_w - 2.0 * 12.0) / 3.0;
-        let mut out: Vec<(Rect, SettingsControl)> = (0..FontFamily::ALL.len())
-            .map(|i| (Rect::new(controls_x + i as f32 * (family_w + 12.0), row(0), family_w, BUTTON), SettingsControl::Family(i)))
-            .collect();
-        let stepper = |i: usize, down: SettingsControl, up: SettingsControl| {
-            [(Rect::new(controls_x, row(i), BUTTON, BUTTON), down), (Rect::new(area.right() - BUTTON, row(i), BUTTON, BUTTON), up)]
-        };
-        out.extend(stepper(1, SettingsControl::SizeDown, SettingsControl::SizeUp));
-        out.extend(stepper(2, SettingsControl::SpacingDown, SettingsControl::SpacingUp));
-        out.extend(stepper(3, SettingsControl::MarginDown, SettingsControl::MarginUp));
-        out.push((Rect::new(controls_x, row(4), controls_w, BUTTON), SettingsControl::Justify));
-        out
     }
 
     fn contents_area() -> Rect {
@@ -758,6 +773,9 @@ impl ReaderView {
         if phase != Phase::Down {
             return Action::None;
         }
+        if self.settings_open {
+            return self.press_settings(pos, ctx);
+        }
         if self.magnifier.contains(pos) {
             return if self.magnifier.is_close_button(pos) { self.toggle_magnifier() } else { Action::None };
         }
@@ -1073,19 +1091,7 @@ impl ReaderView {
             return Some(Action::Redraw);
         }
         if is_book && Self::top_button(1).contains(pos) {
-            self.settings_open = !self.settings_open;
-            self.contents = None;
-            return Some(Action::Redraw);
-        }
-        if self.settings_open && Self::settings_rect().contains(pos) {
-            let current = self.pages.as_book().map(|book| book.paginator.settings());
-            let control = Self::settings_controls().into_iter().find(|(r, _)| r.contains(pos)).map(|(_, control)| control);
-            if let (Some(current), Some(control)) = (current, control) {
-                let settings = adjust(current, control);
-                if settings != current {
-                    self.apply_settings(settings, ctx);
-                }
-            }
+            self.open_settings();
             return Some(Action::Redraw);
         }
         if pos.y < TOPBAR_HEIGHT {
@@ -1172,6 +1178,7 @@ impl ReaderView {
 
     fn draw_page_and_notes(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
         self.pages.draw(canvas, &mut ctx.text, self.position);
+        self.draw_chapter_name(canvas, &mut ctx.text);
         let (start, end) = self.pages.span();
         for stroke in self.annotations.on_page(start, end) {
             stroke.render(canvas);
@@ -1179,6 +1186,18 @@ impl ReaderView {
         for item in self.annotations.texts_on_page(start, end) {
             draw_text_item(canvas, &mut ctx.text, item);
         }
+    }
+
+    /// The chapter's name over each page but its first, which has its title.
+    fn draw_chapter_name(&self, canvas: &mut Canvas, text: &mut TextRenderer) {
+        let Some(book) = self.pages.as_book().map(|book| book.paginator.book()) else { return };
+        // Plain pages have no room kept for it.
+        if book.typesetting == Typesetting::Plain || self.position == Position::chapter_start(self.position.chapter) {
+            return;
+        }
+        let Some(name) = book.chapter_name(self.position) else { return };
+        let row = Rect::new(CONTENTS_SIDE_PADDING * 2.0, CHAPTER_NAME_CENTER - CHAPTER_NAME_PX, SCREEN_WIDTH as f32 - CONTENTS_SIDE_PADDING * 4.0, CHAPTER_NAME_PX * 2.0);
+        text.draw_label(canvas, Face::SansRegular, CHAPTER_NAME_PX, row, name, Gray::DARK, Align::Center);
     }
 
     pub fn draw(&mut self, canvas: &mut Canvas, ctx: &mut UiContext) {
@@ -1207,8 +1226,10 @@ impl ReaderView {
             self.draw_contents(canvas, ctx, list.first);
             self.draw_top_bar(canvas, ctx);
         }
-        if self.settings_open {
-            self.draw_settings(canvas, ctx);
+        if let Some(settings) = self.pages.as_book().map(|book| book.paginator.settings()).filter(|_| self.settings_open) {
+            let typesetting = self.annotations.typesetting.unwrap_or_default();
+            reader_settings::draw(canvas, &mut ctx.text, settings, typesetting, !self.annotations.pages.is_empty());
+            return;
         }
         let page_count = self.pages.page_number(self.position).map(|(_, pages)| pages);
         self.lasso.draw(canvas, &mut ctx.text, self.pages.start(), page_count);
@@ -1236,6 +1257,8 @@ impl ReaderView {
     fn draw_footer(&self, canvas: &mut Canvas, ctx: &mut UiContext) {
         let (done, total) = self.last_progress;
         let mut label = match self.pages.page_number(self.position) {
+            // Just the page, like a printed book; the bars tell the rest.
+            Some((page, _)) if self.pages.as_book().is_some() && !self.chrome => page.to_string(),
             Some((page, pages)) => format!("{page} of {pages}"),
             None => format!("Laying out… {done}/{total} chapters"),
         };
@@ -1284,25 +1307,45 @@ impl ReaderView {
         };
         let title_left = Self::back_button().right() + 24.0;
         let title = Rect::new(title_left, 0.0, title_end - title_left - 24.0, TOPBAR_HEIGHT);
-        ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title, self.pages.title(), Gray::BLACK, Align::Left);
+        let Some(left) = self.pages.pages_left_in_chapter(self.position) else {
+            ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, title, self.pages.title(), Gray::BLACK, Align::Left);
+            return;
+        };
+        let left = match left {
+            0 => "Last page of this chapter".to_owned(),
+            1 => "1 page left in this chapter".to_owned(),
+            left => format!("{left} pages left in this chapter"),
+        };
+        // Under the clock, in two lines.
+        const LINE_HEIGHT: f32 = 36.0;
+        const FIRST_LINE: f32 = 40.0;
+        let line = |index: f32| Rect::new(title.x, FIRST_LINE + index * LINE_HEIGHT, title.w, LINE_HEIGHT);
+        ctx.text.draw_label(canvas, Face::SansBold, UI_FONT_PX, line(0.0), self.pages.title(), Gray::BLACK, Align::Left);
+        ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, line(1.0), &left, Gray::DARK, Align::Left);
     }
 
     fn draw_contents(&self, canvas: &mut Canvas, ctx: &mut UiContext, first: usize) {
         let area = Self::contents_area();
         canvas.fill_rect(area, Gray::WHITE);
-        let Some(book) = self.pages.as_book().map(|pages| pages.paginator.book()) else { return };
+        let Some(paginator) = self.pages.as_book().map(|pages| &pages.paginator) else { return };
+        let book = paginator.book();
         let current = book.contents_index_at(self.position);
         let per_screen = Self::contents_rows_per_screen().max(1);
         for (slot, (index, entry)) in book.contents.iter().enumerate().skip(first).take(per_screen).enumerate() {
             let row = Self::contents_row(slot);
             let indent = CONTENTS_SIDE_PADDING + entry.depth as f32 * CONTENTS_INDENT;
-            let label = Rect::new(indent, row.y, row.w - indent - CONTENTS_SIDE_PADDING, row.h);
+            let label = Rect::new(indent, row.y, row.w - indent - CONTENTS_SIDE_PADDING - PAGE_NUMBER_WIDTH, row.h);
             let reading_here = current == Some(index);
             if reading_here {
-                canvas.fill_rect(Rect::new(0.0, row.y + 16.0, CURRENT_MARKER_WIDTH, row.h - 32.0), Gray::BLACK);
+                let highlight = Rect::new(CONTENTS_SIDE_PADDING / 2.0, row.y + CURRENT_ROW_INSET, row.w - CONTENTS_SIDE_PADDING, row.h - 2.0 * CURRENT_ROW_INSET);
+                canvas.fill_rounded_rect(highlight, CORNER_RADIUS, Gray::LIGHT);
             }
             let face = if reading_here { Face::SansBold } else { Face::SansRegular };
             ctx.text.draw_label(canvas, face, UI_FONT_PX, label, &entry.label, Gray::BLACK, Align::Left);
+            if let Some((page, _)) = paginator.page_number(Position::chapter_start(entry.chapter)) {
+                let number = Rect::new(row.right() - CONTENTS_SIDE_PADDING - PAGE_NUMBER_WIDTH, row.y, PAGE_NUMBER_WIDTH, row.h);
+                ctx.text.draw_label(canvas, face, SMALL_FONT_PX, number, &page.to_string(), Gray::DARK, Align::Right);
+            }
             hline(canvas, CONTENTS_SIDE_PADDING, row.bottom(), row.w - 2.0 * CONTENTS_SIDE_PADDING, Gray::LIGHT);
         }
         let total = book.contents.len();
@@ -1313,53 +1356,12 @@ impl ReaderView {
         let label = format!("Contents · {} of {pages}", first / per_screen + 1);
         ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, pager_label, &label, Gray::MID, Align::Center);
     }
-
-    fn draw_settings(&self, canvas: &mut Canvas, ctx: &mut UiContext) {
-        let Some(settings) = self.pages.as_book().map(|book| book.paginator.settings()) else { return };
-        let area = Self::settings_rect();
-        popover(canvas, area);
-        let labels = [
-            "Font".to_owned(),
-            format!("Size {}", settings.font_px as u32),
-            format!("Spacing {:.1}", settings.line_spacing),
-            format!("Margins {}", settings.margin as u32),
-            "Align".to_owned(),
-        ];
-        for (row, label) in labels.iter().enumerate() {
-            let rect = Rect::new(area.x + 24.0, area.y + 12.0 + row as f32 * SETTINGS_ROW_HEIGHT, SETTINGS_LABEL_WIDTH, SETTINGS_ROW_HEIGHT);
-            ctx.text.draw_label(canvas, Face::SansRegular, SMALL_FONT_PX, rect, label, Gray::BLACK, Align::Left);
-        }
-        for (rect, control) in Self::settings_controls() {
-            match control {
-                SettingsControl::Family(i) => {
-                    let family = FontFamily::ALL[i];
-                    text_button(canvas, &mut ctx.text, rect, family.label(), family == settings.family);
-                }
-                SettingsControl::SizeDown | SettingsControl::SpacingDown | SettingsControl::MarginDown => {
-                    text_button(canvas, &mut ctx.text, rect, "−", false)
-                }
-                SettingsControl::SizeUp | SettingsControl::SpacingUp | SettingsControl::MarginUp => text_button(canvas, &mut ctx.text, rect, "+", false),
-                SettingsControl::Justify => {
-                    let label = if settings.justify { "Justified" } else { "Ragged right" };
-                    text_button(canvas, &mut ctx.text, rect, label, false);
-                }
-            }
-        }
-    }
 }
 
-fn adjust(mut settings: LayoutSettings, control: SettingsControl) -> LayoutSettings {
-    match control {
-        SettingsControl::Family(i) => settings.family = FontFamily::ALL[i],
-        SettingsControl::SizeDown => settings.font_px = (settings.font_px - FONT_STEP_PX).max(MIN_FONT_PX),
-        SettingsControl::SizeUp => settings.font_px = (settings.font_px + FONT_STEP_PX).min(MAX_FONT_PX),
-        SettingsControl::SpacingDown => settings.line_spacing = (settings.line_spacing - LINE_SPACING_STEP).max(LINE_SPACING_RANGE.0),
-        SettingsControl::SpacingUp => settings.line_spacing = (settings.line_spacing + LINE_SPACING_STEP).min(LINE_SPACING_RANGE.1),
-        SettingsControl::MarginDown => settings.margin = (settings.margin - MARGIN_STEP).max(MIN_MARGIN),
-        SettingsControl::MarginUp => settings.margin = (settings.margin + MARGIN_STEP).min(MAX_MARGIN),
-        SettingsControl::Justify => settings.justify = !settings.justify,
-    }
-    settings
+/// Notes stay on pages laid out the way they were when written on.
+fn typesetting_for(annotations: &BookAnnotations) -> Typesetting {
+    let usual = if annotations.pages.is_empty() { Typesetting::Styled } else { Typesetting::Plain };
+    annotations.typesetting.unwrap_or(usual)
 }
 
 /// A stroke moved and scaled into a picture of `source` (screen area) drawn
@@ -1393,4 +1395,22 @@ fn notes_from_pdf_notebook(notebook: Option<NotebookContent>) -> BookAnnotations
     }
     annotations.prune();
     annotations
+}
+
+#[cfg(test)]
+mod typesetting_tests {
+    use super::*;
+
+    const OLD_NOTES: &str = r#"{"pages":[{"anchor":{"chapter":0,"block":0,"offset":0},"strokes":[]}]}"#;
+
+    #[test]
+    fn notes_from_before_book_styles_stay_on_plain_pages() {
+        let old: BookAnnotations = serde_json::from_str(OLD_NOTES).unwrap();
+        assert_eq!(typesetting_for(&old), Typesetting::Plain);
+        assert_eq!(typesetting_for(&BookAnnotations::default()), Typesetting::Styled);
+        let chosen = BookAnnotations { typesetting: Some(Typesetting::Styled), ..old.clone() };
+        let saved = serde_json::to_string(&chosen).unwrap();
+        assert_eq!(typesetting_for(&serde_json::from_str(&saved).unwrap()), Typesetting::Styled);
+        assert!(!serde_json::to_string(&old).unwrap().contains("typesetting"), "what PDFs save, and their fingerprint, is unchanged");
+    }
 }

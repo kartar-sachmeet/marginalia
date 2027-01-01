@@ -5,7 +5,7 @@
 
 use super::canvas::{Canvas, Gray};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Face {
@@ -15,9 +15,15 @@ pub enum Face {
     SerifBold,
     SerifItalic,
     Classic,
+    SansItalic,
+    SansBoldItalic,
+    SerifBoldItalic,
+    ClassicBold,
+    ClassicItalic,
+    ClassicBoldItalic,
 }
 
-const FACE_COUNT: usize = 6;
+const FACE_COUNT: usize = 12;
 
 impl Face {
     fn index(self) -> usize {
@@ -31,30 +37,44 @@ static SERIF_REGULAR: &[u8] = include_bytes!("../../assets/fonts/NotoSerif-Regul
 static SERIF_BOLD: &[u8] = include_bytes!("../../assets/fonts/NotoSerif-Bold.ttf");
 static SERIF_ITALIC: &[u8] = include_bytes!("../../assets/fonts/NotoSerif-Italic.ttf");
 static CLASSIC: &[u8] = include_bytes!("../../assets/fonts/LiberationSerif-Regular.ttf");
+static SANS_ITALIC: &[u8] = include_bytes!("../../assets/fonts/NotoSans-Italic.ttf");
+static SANS_BOLD_ITALIC: &[u8] = include_bytes!("../../assets/fonts/NotoSans-BoldItalic.ttf");
+static SERIF_BOLD_ITALIC: &[u8] = include_bytes!("../../assets/fonts/NotoSerif-BoldItalic.ttf");
+static CLASSIC_BOLD: &[u8] = include_bytes!("../../assets/fonts/LiberationSerif-Bold.ttf");
+static CLASSIC_ITALIC: &[u8] = include_bytes!("../../assets/fonts/LiberationSerif-Italic.ttf");
+static CLASSIC_BOLD_ITALIC: &[u8] = include_bytes!("../../assets/fonts/LiberationSerif-BoldItalic.ttf");
 
+/// In the order of `Face`.
+static FACE_FILES: [&[u8]; FACE_COUNT] = [
+    SANS_REGULAR,
+    SANS_BOLD,
+    SERIF_REGULAR,
+    SERIF_BOLD,
+    SERIF_ITALIC,
+    CLASSIC,
+    SANS_ITALIC,
+    SANS_BOLD_ITALIC,
+    SERIF_BOLD_ITALIC,
+    CLASSIC_BOLD,
+    CLASSIC_ITALIC,
+    CLASSIC_BOLD_ITALIC,
+];
+
+/// Each face is read when first used: parsing one takes a noticeable moment on
+/// the tablet, and most screens need only a few.
 pub struct Fonts {
-    faces: [fontdue::Font; FACE_COUNT],
+    faces: [OnceLock<fontdue::Font>; FACE_COUNT],
 }
 
 impl Fonts {
     pub fn load() -> Arc<Fonts> {
-        let parse = |bytes: &[u8]| {
-            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).expect("bundled font must parse")
-        };
-        Arc::new(Fonts {
-            faces: [
-                parse(SANS_REGULAR),
-                parse(SANS_BOLD),
-                parse(SERIF_REGULAR),
-                parse(SERIF_BOLD),
-                parse(SERIF_ITALIC),
-                parse(CLASSIC),
-            ],
-        })
+        Arc::new(Fonts { faces: std::array::from_fn(|_| OnceLock::new()) })
     }
 
     pub fn font(&self, face: Face) -> &fontdue::Font {
-        &self.faces[face.index()]
+        self.faces[face.index()].get_or_init(|| {
+            fontdue::Font::from_bytes(FACE_FILES[face.index()], fontdue::FontSettings::default()).expect("bundled font must parse")
+        })
     }
 
     /// The requested face if it has a glyph for `ch`, otherwise the first bundled

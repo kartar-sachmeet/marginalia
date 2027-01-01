@@ -1,5 +1,5 @@
 use crate::ink::{Author, Stroke};
-use crate::reader::Position;
+use crate::reader::{Position, Typesetting};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -469,6 +469,10 @@ mod tests {
 /// position where its page began, so it comes back with that text.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BookAnnotations {
+    /// Ebooks: how the pages the notes sit on are laid out. Notes from before
+    /// books were set in their own styles say nothing, and sit on plain pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typesetting: Option<Typesetting>,
     pub pages: Vec<PageInk>,
 }
 

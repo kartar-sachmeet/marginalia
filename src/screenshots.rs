@@ -248,6 +248,8 @@ const GARDEN_PLAN_CARD: usize = 0;
 /// The reader's footer: the lasso and the page number.
 const LASSO_BUTTON: (f32, f32) = (440.0, 1832.0);
 const PAGE_NUMBER: (f32, f32) = (702.0, 1832.0);
+/// The larger A on the Themes & Settings sheet.
+const LARGER_TEXT: (f32, f32) = (1200.0, 1100.0);
 /// Right of the AI button.
 const MAGNIFIER_BUTTON: (f32, f32) = (1048.0, 1832.0);
 /// Renders lock screens; `which` is empty (the first), a number, or `all`
@@ -355,9 +357,8 @@ fn play(scene: &str, app: &mut App) -> anyhow::Result<()> {
             }
             if scene == "reader-settings" {
                 tap(app, 1404.0 - 16.0 - 2.0 * 96.0 + 40.0, 60.0); // Aa
-                let size_up = (1404.0 - 680.0 - 24.0 + 12.0 + 680.0 - 24.0 - 38.0, 132.0 + 12.0 + 96.0 + 48.0);
-                tap(app, size_up.0, size_up.1);
-                tap(app, size_up.0, size_up.1);
+                tap(app, LARGER_TEXT.0, LARGER_TEXT.1);
+                tap(app, LARGER_TEXT.0, LARGER_TEXT.1);
             }
             if scene == "contents" {
                 tap(app, 1404.0 - 16.0 - 96.0 + 40.0, 60.0); // contents

@@ -196,6 +196,14 @@ impl Pages {
         }
     }
 
+    /// Pages after this one in the book's current chapter, once known. A PDF has none to count.
+    pub fn pages_left_in_chapter(&self, position: Position) -> Option<usize> {
+        let paginator = &self.as_book()?.paginator;
+        let (page, pages) = paginator.page_number(position)?;
+        let next = paginator.book().next_contents_chapter(position).and_then(|chapter| paginator.page_number(Position::chapter_start(chapter)));
+        Some(next.map_or(pages + 1, |(first, _)| first).saturating_sub(page + 1))
+    }
+
     pub fn start_of_page(&self, number: usize) -> Option<Position> {
         match self {
             Pages::Book(book) => book.paginator.start_of_page(number),
@@ -214,15 +222,20 @@ impl Pages {
     /// The words a lasso loop went round (none for PDFs).
     pub fn words_inside(&self, polygon: &[Point]) -> String {
         let Pages::Book(book) = self else { return String::new() };
-        let words: Vec<&str> = book
+        let words = book
             .page
             .words
             .iter()
             // A point inside the word's first letter, halfway up the x-height.
-            .filter(|word| point_in_polygon(Point::new(word.x + word.px * 0.3, word.baseline - word.px * 0.3), polygon))
-            .map(|word| word.text.as_str())
-            .collect();
-        words.join(" ")
+            .filter(|word| point_in_polygon(Point::new(word.x + word.px * 0.3, word.baseline - word.px * 0.3), polygon));
+        let mut inside = String::new();
+        for word in words {
+            match word.hyphenated {
+                true => inside.push_str(word.text.trim_end_matches('-')),
+                false => inside.extend([word.text.as_str(), " "]),
+            }
+        }
+        inside.trim_end().to_owned()
     }
 
     /// Whether the page shown can be drawn now (a PDF page may still be rendering).
